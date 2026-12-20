@@ -212,12 +212,11 @@ impl ShellDialect {
         out
     }
 
-    /// Returns the path-list separator for this dialect.
-    const fn path_sep(self) -> char {
+    /// Returns the path-list separator for this dialect on the given OS family.
+    const fn path_sep_for_os(self, is_windows: bool) -> char {
         match self {
-            ShellDialect::PowerShell => ';',
-            ShellDialect::Nushell => {
-                if cfg!(windows) {
+            ShellDialect::PowerShell | ShellDialect::Nushell => {
+                if is_windows {
                     ';'
                 } else {
                     ':'
@@ -227,21 +226,22 @@ impl ShellDialect {
         }
     }
 
+    /// Returns the path-list separator for this dialect.
+    const fn path_sep(self) -> char {
+        self.path_sep_for_os(cfg!(windows))
+    }
+
+    /// Whether an environment variable holds a list of paths that should be split into entries
+    /// on the given OS family.
+    fn is_path_list_for_os(self, name: &str, value: &str, is_windows: bool) -> bool {
+        value.contains(self.path_sep_for_os(is_windows))
+            && (contains_ignore_ascii_case(name, "PATH")
+                || ends_with_ignore_ascii_case(name, "DIRS"))
+    }
+
     /// Whether an environment variable holds a list of paths that should be split into entries.
     fn is_path_list(self, name: &str, value: &str) -> bool {
-        match self {
-            ShellDialect::PowerShell => value.contains(';'),
-            ShellDialect::Nushell => {
-                value.contains(self.path_sep())
-                    && (contains_ignore_ascii_case(name, "PATH")
-                        || ends_with_ignore_ascii_case(name, "DIRS"))
-            }
-            ShellDialect::Posix | ShellDialect::Fish => {
-                value.contains(':')
-                    && (contains_ignore_ascii_case(name, "PATH")
-                        || ends_with_ignore_ascii_case(name, "DIRS"))
-            }
-        }
+        self.is_path_list_for_os(name, value, cfg!(windows))
     }
 
     /// Returns common built-in and special variable entries for this shell dialect.
@@ -1010,15 +1010,22 @@ fn build_var_scope_entry(dialect: ShellDialect, ctx: &RuntimeContext) -> Entry {
         let sanitized = sanitize_single_line(branch.trim());
         let trimmed = sanitized.trim();
         if !trimmed.is_empty() {
-            root.children.push(
-                Entry::new(
-                    "$GIT_BRANCH",
+            if let Some(quoted) = quote_shell_literal(dialect, trimmed) {
+                let mut branch_entry = Entry::new(
+                    &quoted,
                     format!("$GIT_BRANCH ({trimmed})"),
-                    EntryKind::Var,
+                    EntryKind::Value,
                     trimmed,
                 )
-                .with_literal(true),
-            );
+                .with_literal(true);
+                branch_entry.children.push(Entry::new(
+                    quoted,
+                    format!("Literal: {trimmed}"),
+                    EntryKind::Value,
+                    "Insert current Git branch name",
+                ));
+                root.children.push(branch_entry);
+            }
         }
     }
 
@@ -1058,6 +1065,9 @@ fn build_var_scope_entry(dialect: ShellDialect, ctx: &RuntimeContext) -> Entry {
     }
 
     for child in &mut root.children {
+        if !child.children.is_empty() {
+            continue;
+        }
         let tok = child.text.clone();
         let val = sanitize_single_line(&child.desc).into_owned();
         child.children.push(Entry::new(
@@ -1317,7 +1327,8 @@ pub(super) fn load_catalog_with_context(
     }
 
     // 3c. Merge project-local task targets (justfile, Makefile, package.json, mise.toml)
-    //     from the active working directory so Pane 2/3 immediately surfaces them.
+    //     into already-discovered commands (from PATH, specs, or shell definitions) so Pane 2/3
+    //     immediately surfaces them without injecting uninstalled tools into Pane 1.
     for task_spec in env_src.project_task_specs() {
         let key = task_spec.text.to_ascii_lowercase();
         if disabled.contains(&key) {
@@ -1327,9 +1338,6 @@ pub(super) fn load_catalog_with_context(
             merge_project_task_spec_into_entry(cli_entry, task_spec);
         } else if let Some(ps_entry) = ps_map.get_mut(&key) {
             merge_project_task_spec_into_entry(ps_entry, task_spec);
-        } else {
-            cli_order.push(key.clone());
-            cli_map.insert(key, task_spec);
         }
     }
 
@@ -1531,6 +1539,23 @@ mod tests {
         assert!(ps_scope.is_scope_root());
         assert_eq!(ps_scope.text, "$env:");
         assert_eq!(ps_scope.label, "$env:Variables");
+        let ps_path = ps_scope
+            .children
+            .iter()
+            .find(|c| c.label == "PATH")
+            .expect("PATH in PowerShell scope");
+        assert_eq!(ps_path.text, "$env:PATH");
+        let ps_path_entries: Vec<&str> =
+            ps_path.children.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(
+            ps_path_entries,
+            if cfg!(windows) {
+                vec!["C:\\bin", "D:\\tools"]
+            } else {
+                vec!["/usr/bin", "/usr/local/bin"]
+            }
+        );
+
         let ps_win_list = ps_scope
             .children
             .iter()
@@ -1542,7 +1567,10 @@ mod tests {
             .iter()
             .map(|c| c.label.as_str())
             .collect();
-        assert_eq!(ps_win_entries, vec!["C:\\one", "C:\\two"]);
+        assert_eq!(
+            ps_win_entries,
+            vec!["Insert $env:WIN_LIST", "Literal: C:\\one;C:\\two"]
+        );
 
         let posix_scope = build_env_scope_entry_from_vars(ShellDialect::Posix, sample_vars.clone());
         assert!(posix_scope.is_scope_root());
@@ -1651,10 +1679,41 @@ mod tests {
         let git_var = ps_vars
             .children
             .iter()
-            .find(|c| c.text == "$GIT_BRANCH")
+            .find(|c| c.label.starts_with("$GIT_BRANCH"))
             .expect("$GIT_BRANCH in var scope when git branch detected");
         assert!(git_var.has_literal);
+        assert_eq!(git_var.kind, EntryKind::Value);
+        assert_eq!(git_var.text, "'feat/roadmap'");
         assert!(git_var.desc.contains("feat/roadmap"));
+        assert_eq!(git_var.children.len(), 1);
+        assert_eq!(git_var.children[0].text, "'feat/roadmap'");
+        assert_eq!(git_var.children[0].label, "Literal: feat/roadmap");
+
+        // Verify $GIT_BRANCH quotes spaces cleanly across all 4 dialects and never emits `$GIT_BRANCH`
+        let spaced_ctx = RuntimeContext {
+            git_branch: Some("feat/my branch".to_string()),
+            ..Default::default()
+        };
+        for dialect in [
+            ShellDialect::Posix,
+            ShellDialect::Fish,
+            ShellDialect::PowerShell,
+            ShellDialect::Nushell,
+        ] {
+            let scope = build_var_scope_entry(dialect, &spaced_ctx);
+            let branch = scope
+                .children
+                .iter()
+                .find(|c| c.label.starts_with("$GIT_BRANCH"))
+                .expect("branch entry");
+            assert_eq!(branch.text, "'feat/my branch'");
+            assert_eq!(branch.children.len(), 1);
+            assert_eq!(branch.children[0].text, "'feat/my branch'");
+            assert!(
+                !branch.children.iter().any(|c| c.text == "$GIT_BRANCH"),
+                "must never emit undefined $GIT_BRANCH in {dialect:?}"
+            );
+        }
 
         let null_entry = ps_vars
             .children
@@ -2346,7 +2405,70 @@ commands:
         let just = catalog.iter().find(|e| e.text == "just").expect("just");
         assert!(just.children.iter().any(|c| c.text == "build"));
 
+        // Uninstalled package managers from package.json must NOT be injected into Pane 1
+        assert!(
+            !catalog
+                .iter()
+                .any(|e| matches!(e.text.as_str(), "pnpm" | "bun" | "yarn")),
+            "uninstalled package managers must not be injected into Pane 1"
+        );
+
         let _ = fs::remove_dir_all(&proj_dir);
+    }
+
+    #[test]
+    fn test_powershell_path_sep_and_is_path_list_respect_os_and_var_name() {
+        assert_eq!(ShellDialect::PowerShell.path_sep_for_os(true), ';');
+        assert_eq!(ShellDialect::PowerShell.path_sep_for_os(false), ':');
+        assert_eq!(ShellDialect::Nushell.path_sep_for_os(true), ';');
+        assert_eq!(ShellDialect::Nushell.path_sep_for_os(false), ':');
+
+        // Path-like variables split on OS-appropriate separator
+        assert!(ShellDialect::PowerShell.is_path_list_for_os("PATH", r"C:\Windows;C:\Tools", true));
+        assert!(ShellDialect::PowerShell.is_path_list_for_os(
+            "PSModulePath",
+            "/usr/local/share/powershell/Modules:/opt/modules",
+            false
+        ));
+        assert!(ShellDialect::PowerShell.is_path_list_for_os(
+            "XDG_DATA_DIRS",
+            "/usr/local/share:/usr/share",
+            false
+        ));
+
+        // Non-path variables containing ';' must NOT be split as path lists
+        assert!(!ShellDialect::PowerShell.is_path_list_for_os(
+            "CONN_STR",
+            "Server=localhost;Database=app",
+            true
+        ));
+        assert!(!ShellDialect::PowerShell.is_path_list_for_os(
+            "LS_COLORS",
+            "di=1;34:ln=1;36",
+            true
+        ));
+        assert!(!ShellDialect::PowerShell.is_path_list_for_os(
+            "CONN_STR",
+            "Server=localhost;Database=app",
+            false
+        ));
+
+        // End-to-end env scope preserves Insert $env:VAR and Literal children for semicolon values
+        let env_scope = build_env_scope_entry_from_vars(
+            ShellDialect::PowerShell,
+            vec![(
+                "CONN_STR".to_string(),
+                "Server=localhost;Database=app".to_string(),
+            )],
+        );
+        let conn = env_scope
+            .children
+            .iter()
+            .find(|c| c.label == "CONN_STR")
+            .expect("CONN_STR env entry");
+        assert_eq!(conn.children.len(), 2);
+        assert_eq!(conn.children[0].label, "Insert $env:CONN_STR");
+        assert!(conn.children[1].label.starts_with("Literal: "));
     }
 
     #[test]

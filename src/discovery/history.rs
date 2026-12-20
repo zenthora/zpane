@@ -220,12 +220,6 @@ pub(super) fn detect_shell_history_with_source_from(
     }
 
     let mut candidates = Vec::new();
-    if let Some(histfile) = histfile {
-        let trimmed = histfile.trim();
-        if !trimmed.is_empty() && !trimmed.contains('\0') {
-            candidates.push(PathBuf::from(trimmed));
-        }
-    }
 
     match dialect {
         ShellDialect::PowerShell => {
@@ -285,6 +279,12 @@ pub(super) fn detect_shell_history_with_source_from(
             }
         }
         ShellDialect::Posix => {
+            if let Some(histfile) = histfile {
+                let trimmed = histfile.trim();
+                if !trimmed.is_empty() && !trimmed.contains('\0') {
+                    candidates.push(PathBuf::from(trimmed));
+                }
+            }
             if let Some(home) = home {
                 let prefers_zsh = shell
                     .map(|s| {
@@ -422,5 +422,102 @@ git status
             parse_shell_history_from_str(ShellDialect::Nushell, sqlite_header, 10).is_empty(),
             "Nushell SQLite binary history must be skipped cleanly without garbage"
         );
+    }
+
+    #[test]
+    fn test_histfile_env_only_applies_to_posix_dialect() {
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "zpane_histfile_scope_{}_{uniq}",
+            std::process::id()
+        ));
+        let home = root.join("home");
+        let xdg_data = root.join("xdg_data");
+        let xdg_config = root.join("xdg_config");
+        let fish_dir = xdg_data.join("fish");
+        let nu_dir = xdg_config.join("nushell");
+        let ps_dir = home
+            .join(".local")
+            .join("share")
+            .join("powershell")
+            .join("PSReadLine");
+        for dir in [&home, &fish_dir, &nu_dir, &ps_dir] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        let zsh_hist = home.join(".zsh_history");
+        std::fs::write(&zsh_hist, ": 1700000001:0;zsh-only-cmd\n").unwrap();
+        std::fs::write(
+            fish_dir.join("fish_history"),
+            "- cmd: fish-native-cmd\n  when: 1700000001\n",
+        )
+        .unwrap();
+        std::fs::write(nu_dir.join("history.txt"), "nu-native-cmd\n").unwrap();
+        std::fs::write(ps_dir.join("ConsoleHost_history.txt"), "Get-Process\n").unwrap();
+        let histfile_str = zsh_hist.to_string_lossy().into_owned();
+
+        // POSIX honors HISTFILE
+        let (posix_src, posix_cmds) = detect_shell_history_with_source_from(
+            ShellDialect::Posix,
+            10,
+            false,
+            false,
+            Some(&histfile_str),
+            Some("/bin/bash"),
+            None,
+            Some(&xdg_data),
+            Some(&xdg_config),
+            Some(&home),
+        );
+        assert_eq!(posix_src.as_deref(), Some(zsh_hist.as_path()));
+        assert_eq!(posix_cmds, vec!["zsh-only-cmd"]);
+
+        // Fish, Nushell, and PowerShell ignore inherited POSIX HISTFILE and read native history
+        let (_, fish_cmds) = detect_shell_history_with_source_from(
+            ShellDialect::Fish,
+            10,
+            false,
+            false,
+            Some(&histfile_str),
+            Some("/bin/zsh"),
+            None,
+            Some(&xdg_data),
+            Some(&xdg_config),
+            Some(&home),
+        );
+        assert_eq!(fish_cmds, vec!["fish-native-cmd"]);
+
+        let (_, nu_cmds) = detect_shell_history_with_source_from(
+            ShellDialect::Nushell,
+            10,
+            false,
+            false,
+            Some(&histfile_str),
+            Some("/bin/zsh"),
+            None,
+            Some(&xdg_data),
+            Some(&xdg_config),
+            Some(&home),
+        );
+        assert_eq!(nu_cmds, vec!["nu-native-cmd"]);
+
+        let (_, ps_cmds) = detect_shell_history_with_source_from(
+            ShellDialect::PowerShell,
+            10,
+            false,
+            false,
+            Some(&histfile_str),
+            Some("/bin/zsh"),
+            None,
+            Some(&xdg_data),
+            Some(&xdg_config),
+            Some(&home),
+        );
+        assert_eq!(ps_cmds, vec!["Get-Process"]);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
