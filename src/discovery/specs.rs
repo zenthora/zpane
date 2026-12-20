@@ -249,12 +249,13 @@ pub(super) fn parse_spec_str(file_name: &str, content: &str) -> anyhow::Result<E
         anyhow::bail!("Empty spec file: {file_name}");
     }
 
-    let value: serde_json::Value =
-        if ends_with_ignore_ascii_case(file_name, ".json") || trimmed.starts_with('{') {
-            serde_json::from_str(trimmed)?
-        } else {
-            yaml_to_json(trimmed)?
-        };
+    let value: serde_json::Value = if ends_with_ignore_ascii_case(file_name, ".json") {
+        serde_json::from_str(trimmed)?
+    } else if trimmed.starts_with('{') {
+        serde_json::from_str(trimmed).or_else(|_| parse_yaml_inline(trimmed, 0))?
+    } else {
+        yaml_to_json(trimmed)?
+    };
 
     spec_value_to_entry(value)
 }
@@ -293,12 +294,18 @@ fn spec_value_to_entry(value: serde_json::Value) -> anyhow::Result<Entry> {
             .and_then(|v| v.as_str())
             .unwrap_or("Declarative command spec");
         let desc = sanitize_multiline_desc(raw_desc.trim());
-        Ok(Entry::new(
-            trimmed_name,
-            trimmed_name,
-            EntryKind::Cli,
-            desc.as_ref(),
-        ))
+        let mut entry = Entry::new(trimmed_name, trimmed_name, EntryKind::Cli, desc.as_ref());
+        if let Some(aliases) = obj.get("aliases").and_then(|v| v.as_array()) {
+            for alias in aliases.iter().filter_map(|v| v.as_str()).take(32) {
+                let clean = sanitize_single_line(alias.trim());
+                if !clean.is_empty()
+                    && !entry.aliases.iter().any(|a| a.eq_ignore_ascii_case(&clean))
+                {
+                    entry.aliases.push(clean.into_owned());
+                }
+            }
+        }
+        Ok(entry)
     } else {
         anyhow::bail!("Unrecognized declarative spec format");
     }
@@ -488,23 +495,29 @@ fn parse_carapace_flag_if_new<'a>(
 
     // Prefer long option (--foo) as primary token; keep short/other variants as Parameter Aliases
     let primary_idx = parts.iter().position(|p| p.starts_with("--")).unwrap_or(0);
-    let primary_ref = parts[primary_idx].as_ref();
-    let dedup_key: Cow<'a, str> = if primary_ref.bytes().any(|b| b.is_ascii_uppercase()) {
-        let lower = primary_ref.to_ascii_lowercase();
-        if seen_flags.contains(lower.as_str()) {
-            return None;
+    let any_seen = parts.iter().any(|p| {
+        let s = p.as_ref();
+        if s.bytes().any(|b| b.is_ascii_uppercase()) {
+            seen_flags.contains(s.to_ascii_lowercase().as_str())
+        } else {
+            seen_flags.contains(s)
         }
-        Cow::Owned(lower)
-    } else {
-        if seen_flags.contains(primary_ref) {
-            return None;
-        }
-        match &parts[primary_idx] {
-            Cow::Borrowed(s) => Cow::Borrowed(*s),
-            Cow::Owned(s) => Cow::Owned(s.clone()),
-        }
-    };
-    seen_flags.insert(dedup_key);
+    });
+    if any_seen {
+        return None;
+    }
+    for part in &parts {
+        let s = part.as_ref();
+        let key: Cow<'a, str> = if s.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(s.to_ascii_lowercase())
+        } else {
+            match part {
+                Cow::Borrowed(b) => Cow::Borrowed(*b),
+                Cow::Owned(o) => Cow::Owned(o.clone()),
+            }
+        };
+        seen_flags.insert(key);
+    }
 
     let mut children = Vec::new();
     if !flag_completions.is_empty() {
@@ -555,11 +568,57 @@ fn carapace_completion_item_to_entry(raw: &str, default_kind: EntryKind) -> Opti
         || trimmed.starts_with("$directories(")
     {
         let (macro_label, desc) = if trimmed.starts_with("$directories") {
-            ("$directories", "Dynamic macro: current directory folders")
+            (
+                "$directories".to_string(),
+                "Dynamic macro: current directory folders".to_string(),
+            )
+        } else if let Some(inner) = trimmed
+            .strip_prefix("$files(")
+            .and_then(|s| s.strip_suffix(')'))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let clean_hint = sanitize_single_line(inner);
+            (
+                format!("$files ({clean_hint})"),
+                format!("Dynamic macro: files matching {clean_hint}"),
+            )
         } else {
-            ("$files", "Dynamic macro: current directory files & folders")
+            (
+                "$files".to_string(),
+                "Dynamic macro: current directory files & folders".to_string(),
+            )
         };
         return Some(Entry::placeholder(macro_label, EntryKind::Path, desc));
+    }
+    if trimmed == "$executables" || trimmed.starts_with("$executables(") {
+        return Some(Entry::placeholder(
+            "$executables",
+            EntryKind::Arg,
+            "Dynamic macro: executables on PATH",
+        ));
+    }
+    if trimmed == "$env" || trimmed.starts_with("$env(") {
+        return Some(Entry::placeholder(
+            "$env",
+            EntryKind::Env,
+            "Dynamic macro: environment variable",
+        ));
+    }
+    if trimmed == "$user" || trimmed.starts_with("$user(") {
+        return Some(Entry::placeholder(
+            "$user",
+            EntryKind::Arg,
+            "Dynamic macro: system user",
+        ));
+    }
+    if trimmed.starts_with("$git(") || trimmed.starts_with("$git.") {
+        let clean = sanitize_single_line(trimmed);
+        return Some(Entry::placeholder(
+            clean.as_ref(),
+            EntryKind::Arg,
+            "Dynamic macro: Git repository value",
+        ));
     }
     if trimmed.starts_with('$') {
         return None;
@@ -676,9 +735,13 @@ fn fig_spec_to_entry(spec: &FigSpec, is_root: bool, depth: usize) -> Entry {
             .min(MAX_SPEC_CHILDREN),
     );
 
+    let mut seen_subcmds = HashSet::new();
+    let mut seen_opts = HashSet::new();
+
     if depth < MAX_SPEC_TREE_DEPTH {
         for sub in spec.subcommands.iter().take(MAX_SPEC_CHILDREN) {
-            if is_safe_spec_command_name(sub.name.trim()) {
+            let name = sub.name.trim();
+            if is_safe_spec_command_name(name) && seen_subcmds.insert(name.to_ascii_lowercase()) {
                 children.push(fig_spec_to_entry(sub, false, depth + 1));
             }
         }
@@ -700,6 +763,15 @@ fn fig_spec_to_entry(spec: &FigSpec, is_root: bool, depth: usize) -> Entry {
             .collect();
         if names.is_empty() {
             continue;
+        }
+        if names
+            .iter()
+            .any(|n| seen_opts.contains(&n.to_ascii_lowercase()))
+        {
+            continue;
+        }
+        for n in &names {
+            seen_opts.insert(n.to_ascii_lowercase());
         }
         let primary_idx = names.iter().position(|n| n.starts_with("--")).unwrap_or(0);
         let arg_children = opt
@@ -796,7 +868,17 @@ fn strip_yaml_comment(line: &str) -> &str {
         match ch {
             '\\' if in_double => escaped = true,
             '"' if !in_single => in_double = !in_double,
-            '\'' if !in_double => in_single = !in_single,
+            '\'' if !in_double => {
+                // Only open single-quote mode at a scalar boundary, not on apostrophes (`Don't`).
+                let can_open = idx == 0
+                    || matches!(
+                        bytes[idx - 1],
+                        b' ' | b'\t' | b':' | b'[' | b'{' | b',' | b'-'
+                    );
+                if in_single || can_open {
+                    in_single = !in_single;
+                }
+            }
             '#' if !in_single
                 && !in_double
                 && (idx == 0 || bytes[idx - 1].is_ascii_whitespace()) =>
@@ -952,13 +1034,14 @@ fn consume_yaml_value(
     }
 }
 
-fn find_mapping_colon(text: &str) -> Option<usize> {
+fn find_mapping_colon_mode(text: &str, allow_tight_colon: bool) -> Option<usize> {
     if !text.contains(':') {
         return None;
     }
     let mut in_single = false;
     let mut in_double = false;
     let mut escaped = false;
+    let mut flow_depth = 0usize;
     let bytes = text.as_bytes();
 
     for (idx, ch) in text.char_indices() {
@@ -970,9 +1053,14 @@ fn find_mapping_colon(text: &str) -> Option<usize> {
             '\\' if in_double => escaped = true,
             '"' if !in_single => in_double = !in_double,
             '\'' if !in_double => in_single = !in_single,
-            ':' if !in_single && !in_double => {
+            '[' | '{' if !in_single && !in_double => flow_depth += 1,
+            ']' | '}' if !in_single && !in_double => flow_depth = flow_depth.saturating_sub(1),
+            ':' if !in_single && !in_double && flow_depth == 0 => {
                 let next = bytes.get(idx + 1).copied();
-                if next.is_none() || next.is_some_and(|b| b.is_ascii_whitespace()) {
+                if allow_tight_colon
+                    || next.is_none()
+                    || next.is_some_and(|b| b.is_ascii_whitespace())
+                {
                     return Some(idx);
                 }
             }
@@ -980,6 +1068,10 @@ fn find_mapping_colon(text: &str) -> Option<usize> {
         }
     }
     None
+}
+
+fn find_mapping_colon(text: &str) -> Option<usize> {
+    find_mapping_colon_mode(text, false)
 }
 
 fn parse_yaml_block(
@@ -1091,12 +1183,42 @@ fn parse_yaml_seq(
     Ok((serde_json::Value::Array(seq), idx))
 }
 
+fn is_single_balanced_wrapper(raw: &str, open: char, close: char) -> bool {
+    if raw.len() < 2 || !raw.starts_with(open) || !raw.ends_with(close) {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in raw.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => escaped = true,
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
+            c if c == open && !in_single && !in_double => depth += 1,
+            c if c == close && !in_single && !in_double => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && idx + ch.len_utf8() < raw.len() {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0 && !in_single && !in_double
+}
+
 fn parse_yaml_inline(raw: &str, depth: usize) -> anyhow::Result<serde_json::Value> {
     if depth >= MAX_YAML_DEPTH {
         anyhow::bail!("YAML inline nesting depth exceeds maximum allowed ({MAX_YAML_DEPTH})");
     }
     let trimmed = raw.trim();
-    if trimmed.starts_with('[') && trimmed.ends_with(']') {
+    if is_single_balanced_wrapper(trimmed, '[', ']') {
         let inner = &trimmed[1..trimmed.len() - 1];
         let items = split_flow_items(inner);
         let mut arr = Vec::with_capacity(items.len());
@@ -1109,7 +1231,7 @@ fn parse_yaml_inline(raw: &str, depth: usize) -> anyhow::Result<serde_json::Valu
         return Ok(serde_json::Value::Array(arr));
     }
 
-    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+    if is_single_balanced_wrapper(trimmed, '{', '}') {
         let inner = &trimmed[1..trimmed.len() - 1];
         let pairs = split_flow_items(inner);
         let mut map = serde_json::Map::new();
@@ -1118,11 +1240,12 @@ fn parse_yaml_inline(raw: &str, depth: usize) -> anyhow::Result<serde_json::Valu
             if t.is_empty() {
                 continue;
             }
-            if let Some(colon) = find_mapping_colon(t) {
-                let k = unquote_yaml_scalar(t[..colon].trim());
-                let v = parse_yaml_inline(t[colon + 1..].trim(), depth + 1)?;
-                map.insert(k, v);
-            }
+            let Some(colon) = find_mapping_colon_mode(t, true) else {
+                anyhow::bail!("Malformed YAML flow mapping entry: {t}");
+            };
+            let k = unquote_yaml_scalar(t[..colon].trim());
+            let v = parse_yaml_inline(t[colon + 1..].trim(), depth + 1)?;
+            map.insert(k, v);
         }
         return Ok(serde_json::Value::Object(map));
     }
@@ -1172,8 +1295,30 @@ fn split_flow_items(inner: &str) -> Vec<&str> {
     items
 }
 
+fn is_single_quoted_wrapper(raw: &str, quote: char, allow_backslash: bool) -> bool {
+    if raw.len() < 2 || !raw.starts_with(quote) || !raw.ends_with(quote) {
+        return false;
+    }
+    let inner = &raw[1..raw.len() - 1];
+    let mut chars = inner.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if allow_backslash && ch == '\\' {
+            let _ = chars.next();
+            continue;
+        }
+        if ch == quote {
+            if !allow_backslash && chars.peek() == Some(&quote) {
+                chars.next();
+                continue;
+            }
+            return false;
+        }
+    }
+    true
+}
+
 fn unquote_yaml_scalar(raw: &str) -> String {
-    if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
+    if is_single_quoted_wrapper(raw, '"', true) {
         let inner = &raw[1..raw.len() - 1];
         let mut out = String::with_capacity(inner.len());
         let mut chars = inner.chars();
@@ -1185,6 +1330,20 @@ fn unquote_yaml_scalar(raw: &str) -> String {
                     Some('r') => out.push('\r'),
                     Some('"') => out.push('"'),
                     Some('\\') => out.push('\\'),
+                    Some('/') => out.push('/'),
+                    Some('u') => {
+                        let hex: String = chars.by_ref().take(4).collect();
+                        if hex.len() == 4 {
+                            if let Some(decoded) =
+                                u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32)
+                            {
+                                out.push(decoded);
+                                continue;
+                            }
+                        }
+                        out.push_str("\\u");
+                        out.push_str(&hex);
+                    }
                     Some(other) => {
                         out.push('\\');
                         out.push(other);
@@ -1196,7 +1355,7 @@ fn unquote_yaml_scalar(raw: &str) -> String {
             }
         }
         out
-    } else if raw.len() >= 2 && raw.starts_with('\'') && raw.ends_with('\'') {
+    } else if is_single_quoted_wrapper(raw, '\'', false) {
         raw[1..raw.len() - 1].replace("''", "'")
     } else {
         raw.to_string()
@@ -1879,5 +2038,95 @@ commands:
             "folded block scalar must preserve hashes: {:?}",
             run_sub.desc
         );
+    }
+
+    #[test]
+    fn test_yaml_inline_balance_apostrophe_comment_flow_seq_unquote_and_macros() {
+        let spec_yaml = r#"
+name: demo
+aliases: [dm]
+description: Don't break # stripped comment
+flags:
+  --range: [default: 1] [required]
+  --arrow: "\u2192"
+  --quote: "foo" or "bar"
+  -v: local verbose
+persistentflags:
+  -v, --verbose: persistent verbose
+commands:
+  - {name: sub, description: flow sub}
+completion:
+  flag:
+    range: ["$files([\"*.rs\"])", "$executables", "$env", "$user", "$git(branches)"]
+"#;
+        let entry = parse_spec_str("demo.yaml", spec_yaml).expect("parse yaml edge cases");
+        assert_eq!(entry.desc, "Don't break");
+        assert_eq!(
+            entry
+                .children
+                .iter()
+                .find(|c| c.text == "--range")
+                .unwrap()
+                .desc,
+            "[default: 1] [required]"
+        );
+        assert_eq!(
+            entry
+                .children
+                .iter()
+                .find(|c| c.text == "--arrow")
+                .unwrap()
+                .desc,
+            "\u{2192}"
+        );
+        assert_eq!(
+            entry
+                .children
+                .iter()
+                .find(|c| c.text == "--quote")
+                .unwrap()
+                .desc,
+            "\"foo\" or \"bar\""
+        );
+        assert_eq!(
+            entry
+                .children
+                .iter()
+                .filter(|c| c.text == "-v" || c.text == "--verbose")
+                .count(),
+            1,
+            "local -v must shadow persistent -v, --verbose"
+        );
+        assert!(entry
+            .children
+            .iter()
+            .any(|c| c.text == "sub" && c.desc == "flow sub"));
+        let range_children = &entry
+            .children
+            .iter()
+            .find(|c| c.text == "--range")
+            .unwrap()
+            .children;
+        assert!(range_children
+            .iter()
+            .any(|c| c.label.starts_with("$files (")));
+        assert!(range_children.iter().any(|c| c.label == "$executables"));
+        assert!(range_children.iter().any(|c| c.label == "$env"));
+        assert!(range_children.iter().any(|c| c.label == "$user"));
+        assert!(range_children.iter().any(|c| c.label == "$git(branches)"));
+
+        // Minimal YAML spec with aliases
+        let minimal = parse_spec_str(
+            "min.yaml",
+            "name: mintool\ndescription: min\naliases: [mt]\n",
+        )
+        .expect("parse minimal spec with aliases");
+        assert_eq!(minimal.aliases, vec!["mt"]);
+
+        // Root YAML flow mapping falls back from JSON
+        let flow = parse_spec_str("flow.yaml", "{name: flowtool, flags: {-v: verbose}}")
+            .expect("parse root YAML flow map");
+        assert_eq!(flow.text, "flowtool");
+        assert!(flow.children.iter().any(|c| c.text == "-v"));
     }
 }

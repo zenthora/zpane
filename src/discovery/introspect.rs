@@ -147,6 +147,9 @@ const MAX_CARAPACE_ENTRIES: usize = 1_024;
 const MAX_CHAIN_DEPTH: usize = 8;
 const MAX_INSPECT_INPUT_BYTES: usize = 4_096;
 
+const MAX_CLI_CACHE_ENTRIES: usize = 2048;
+const MAX_WORKER_STACK_SIZE: usize = 64;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedChainRecord {
     #[serde(default)]
@@ -157,6 +160,8 @@ struct CachedChainRecord {
     resolved_exe: Option<PathBuf>,
     #[serde(default)]
     exe_fingerprint: Option<(u64, u64)>,
+    #[serde(default)]
+    modified_nanos: Option<u32>,
     entries: Vec<Entry>,
 }
 
@@ -167,6 +172,8 @@ struct CachedChainRecordRef<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     resolved_exe: Option<&'a Path>,
     exe_fingerprint: Option<(u64, u64)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    modified_nanos: Option<u32>,
     entries: &'a [Entry],
 }
 
@@ -174,6 +181,7 @@ struct CachedChainRecordRef<'a> {
 struct CachedChainEntry {
     resolved_exe: Option<PathBuf>,
     exe_fingerprint: Option<(u64, u64)>,
+    modified_nanos: Option<u32>,
     entries: Vec<Entry>,
     verified: bool,
 }
@@ -440,7 +448,7 @@ pub(super) fn find_executable_in_path(exe: &str) -> Option<PathBuf> {
     resolve_executable_in_dirs(trimmed, &dirs)
 }
 
-fn fingerprint_executable_path(path: &Path) -> Option<(u64, u64)> {
+fn fingerprint_executable_with_nanos(path: &Path) -> Option<((u64, u64), u32)> {
     let meta = fs::metadata(path).ok()?;
     if !meta.is_file() {
         return None;
@@ -452,25 +460,21 @@ fn fingerprint_executable_path(path: &Path) -> Option<(u64, u64)> {
             return None;
         }
     }
-    let secs = meta
-        .modified()
-        .ok()?
-        .duration_since(UNIX_EPOCH)
-        .ok()?
-        .as_secs();
-    Some((secs, meta.len()))
+    let dur = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    Some(((dur.as_secs(), meta.len()), dur.subsec_nanos()))
 }
 
 fn default_exe_probe(path_dirs: Arc<[PathBuf]>) -> Arc<ExeProbe> {
     Arc::new(move |exe: &str, cached_resolved: Option<&Path>| {
-        if let Some(resolved) = cached_resolved.filter(|p| is_safe_resolved_exe_path(p)) {
-            if let Some(fp) = fingerprint_executable_path(resolved) {
-                return Some((resolved.to_path_buf(), fp));
+        // Resolve PATH first so higher-precedence shims/virtualenvs override stale cached paths.
+        if let Some(resolved) = resolve_executable_in_dirs(exe, &path_dirs) {
+            if let Some((fp, _)) = fingerprint_executable_with_nanos(&resolved) {
+                return Some((resolved, fp));
             }
         }
-        let resolved = resolve_executable_in_dirs(exe, &path_dirs)?;
-        let fp = fingerprint_executable_path(&resolved)?;
-        Some((resolved, fp))
+        let resolved = cached_resolved.filter(|p| is_safe_resolved_exe_path(p))?;
+        let (fp, _) = fingerprint_executable_with_nanos(resolved)?;
+        Some((resolved.to_path_buf(), fp))
     })
 }
 
@@ -563,6 +567,7 @@ fn load_cli_disk_cache_from(
             CachedChainEntry {
                 resolved_exe,
                 exe_fingerprint: rec.exe_fingerprint,
+                modified_nanos: rec.modified_nanos,
                 entries: rec.entries,
                 verified: false,
             },
@@ -578,16 +583,28 @@ fn save_cli_disk_cache_to(
     dialect: ShellDialect,
     cache: &HashMap<String, CachedChainEntry>,
 ) {
-    let mut records: HashMap<&str, CachedChainRecordRef<'_>> = HashMap::with_capacity(cache.len());
+    let mut keys: Vec<&str> = cache.keys().map(String::as_str).collect();
+    if keys.len() > MAX_CLI_CACHE_ENTRIES {
+        // Keep the most recently modified entries (and deterministic tie-break by key).
+        keys.sort_unstable_by(|a, b| {
+            let ta = cache[*a].exe_fingerprint.map_or(0, |(s, _)| s);
+            let tb = cache[*b].exe_fingerprint.map_or(0, |(s, _)| s);
+            tb.cmp(&ta).then_with(|| a.cmp(b))
+        });
+        keys.truncate(MAX_CLI_CACHE_ENTRIES);
+    }
+    let mut records: HashMap<&str, CachedChainRecordRef<'_>> = HashMap::with_capacity(keys.len());
     let tag = dialect_cache_tag(dialect);
-    for (key, entry) in cache {
+    for key in keys {
+        let entry = &cache[key];
         records.insert(
-            key.as_str(),
+            key,
             CachedChainRecordRef {
                 schema_version: CLI_CACHE_SCHEMA_VERSION,
                 dialect: tag,
                 resolved_exe: entry.resolved_exe.as_deref(),
                 exe_fingerprint: entry.exe_fingerprint,
+                modified_nanos: entry.modified_nanos,
                 entries: entry.entries.as_slice(),
             },
         );
@@ -623,15 +640,29 @@ fn clamp_introspect_timeout_ms(timeout: Duration) -> u64 {
     ) as u64
 }
 
-fn run_command_with_timeout(exe_path: &Path, args: &[&str], timeout_ms: u64) -> CommandRunOutcome {
-    let mut cmd = Command::new(exe_path);
-    cmd.args(args)
-        .env_remove("FORCE_COLOR")
-        .env_remove("CLICOLOR_FORCE")
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::null())
+#[cfg(unix)]
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+fn run_process_with_timeout(
+    mut cmd: Command,
+    timeout_ms: u64,
+    capture_stderr: bool,
+    max_bytes: usize,
+) -> CommandRunOutcome {
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(if capture_stderr {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     hide_window(&mut cmd);
 
     let mut child = match cmd.spawn() {
@@ -640,20 +671,20 @@ fn run_command_with_timeout(exe_path: &Path, args: &[&str], timeout_ms: u64) -> 
     };
 
     let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-
     let out_handle = thread::spawn(move || {
         stdout_pipe
             .take()
-            .map(|p| read_pipe_bounded(p, MAX_CMD_OUTPUT_BYTES))
+            .map(|p| read_pipe_bounded(p, max_bytes))
             .unwrap_or_default()
     });
-
-    let err_handle = thread::spawn(move || {
-        stderr_pipe
-            .take()
-            .map(|p| read_pipe_bounded(p, MAX_CMD_OUTPUT_BYTES))
-            .unwrap_or_default()
+    let err_handle = capture_stderr.then(|| {
+        let mut stderr_pipe = child.stderr.take();
+        thread::spawn(move || {
+            stderr_pipe
+                .take()
+                .map(|p| read_pipe_bounded(p, max_bytes))
+                .unwrap_or_default()
+        })
     });
 
     let start = Instant::now();
@@ -667,6 +698,17 @@ fn run_command_with_timeout(exe_path: &Path, args: &[&str], timeout_ms: u64) -> 
                 let elapsed = start.elapsed();
                 if elapsed >= limit {
                     timed_out = true;
+                    #[cfg(unix)]
+                    {
+                        let pid = child.id();
+                        if pid > 0 && pid <= i32::MAX as u32 {
+                            // SAFETY: child was spawned with `process_group(0)`, so `-pid` targets
+                            // only this child's isolated process group and never the caller's.
+                            unsafe {
+                                let _ = kill(-(pid as i32), 9);
+                            }
+                        }
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
                     break;
@@ -685,15 +727,26 @@ fn run_command_with_timeout(exe_path: &Path, args: &[&str], timeout_ms: u64) -> 
         return CommandRunOutcome::TimedOut;
     }
     let out_bytes = out_handle.join().unwrap_or_default();
-    let err_bytes = err_handle.join().unwrap_or_default();
     let mut combined = String::from_utf8_lossy(&out_bytes).into_owned();
-    if !err_bytes.is_empty() {
-        if !combined.is_empty() {
-            combined.push('\n');
+    if let Some(handle) = err_handle {
+        let err_bytes = handle.join().unwrap_or_default();
+        if !err_bytes.is_empty() {
+            if !combined.is_empty() {
+                combined.push('\n');
+            }
+            combined.push_str(&String::from_utf8_lossy(&err_bytes));
         }
-        combined.push_str(&String::from_utf8_lossy(&err_bytes));
     }
     CommandRunOutcome::Output(combined)
+}
+
+fn run_command_with_timeout(exe_path: &Path, args: &[&str], timeout_ms: u64) -> CommandRunOutcome {
+    let mut cmd = Command::new(exe_path);
+    cmd.args(args)
+        .env_remove("FORCE_COLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .env("NO_COLOR", "1");
+    run_process_with_timeout(cmd, timeout_ms, true, MAX_CMD_OUTPUT_BYTES)
 }
 
 fn run_man_with_timeout(man_path: &Path, args: &[&str], timeout_ms: u64) -> CommandRunOutcome {
@@ -705,53 +758,8 @@ fn run_man_with_timeout(man_path: &Path, args: &[&str], timeout_ms: u64) -> Comm
         .env("MANWIDTH", "100")
         .env("NO_COLOR", "1")
         .env_remove("FORCE_COLOR")
-        .env_remove("CLICOLOR_FORCE")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    hide_window(&mut cmd);
-
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(_) => return CommandRunOutcome::Output(String::new()),
-    };
-
-    let mut stdout_pipe = child.stdout.take();
-    let out_handle = thread::spawn(move || {
-        stdout_pipe
-            .take()
-            .map(|p| read_pipe_bounded(p, MAX_MAN_OUTPUT_BYTES))
-            .unwrap_or_default()
-    });
-
-    let start = Instant::now();
-    let limit = Duration::from_millis(timeout_ms);
-    let mut poll_ms = 1u64;
-    let mut timed_out = false;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                let elapsed = start.elapsed();
-                if elapsed >= limit {
-                    timed_out = true;
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break;
-                }
-                let remaining = limit - elapsed;
-                thread::sleep(Duration::from_millis(poll_ms).min(remaining));
-                poll_ms = (poll_ms * 2).min(8);
-            }
-            Err(_) => break,
-        }
-    }
-
-    if timed_out {
-        return CommandRunOutcome::TimedOut;
-    }
-    let out_bytes = out_handle.join().unwrap_or_default();
-    CommandRunOutcome::Output(String::from_utf8_lossy(&out_bytes).into_owned())
+        .env_remove("CLICOLOR_FORCE");
+    run_process_with_timeout(cmd, timeout_ms, false, MAX_MAN_OUTPUT_BYTES)
 }
 
 /// Adapter signature for running a CLI command (`exe`, `args`) and returning its bounded run outcome.
@@ -858,19 +866,20 @@ fn parse_carapace_export(json_str: &str) -> Vec<Entry> {
     let mut seen = HashSet::with_capacity(cap);
     for item in export.values.into_iter().take(MAX_CARAPACE_ENTRIES) {
         let clean_text = sanitize_single_line(item.value.trim());
-        let text_trimmed = clean_text.trim();
-        if text_trimmed.is_empty() || !seen.insert(text_trimmed.to_ascii_lowercase()) {
+        let text_norm = clean_text.trim();
+        if text_norm.is_empty() || !seen.insert(text_norm.to_ascii_lowercase()) {
             continue;
         }
-        let text = text_trimmed.to_string();
+        let text = text_norm.to_string();
+        let tag = item.tag.as_str();
+        let is_flag_like = text.starts_with('-') || contains_ignore_ascii_case(tag, "flag");
         let clean_display = sanitize_single_line(item.display.trim());
         let label = if clean_display.trim().is_empty() {
             text.clone()
         } else {
             clean_display.trim().to_string()
         };
-        let tag = item.tag.as_str();
-        let kind = if text.starts_with('-') || contains_ignore_ascii_case(tag, "flag") {
+        let kind = if is_flag_like {
             if text.ends_with('=') {
                 EntryKind::Param
             } else {
@@ -926,13 +935,16 @@ fn man_page_for_chain(clean_chain: &[&str]) -> Option<String> {
     }
     match clean_chain.len() {
         1 => Some(exe_base.to_string()),
-        2 => {
-            let sub = clean_chain[1];
-            if is_safe_man_segment(sub) {
-                Some(format!("{exe_base}-{sub}"))
-            } else {
-                None
+        2 | 3 => {
+            let mut page = exe_base.to_string();
+            for &sub in &clean_chain[1..] {
+                if !is_safe_man_segment(sub) {
+                    return None;
+                }
+                page.push('-');
+                page.push_str(sub);
             }
+            Some(page)
         }
         _ => None,
     }
@@ -1006,6 +1018,9 @@ fn classify_man_section_header(line: &str) -> Option<bool> {
     ) {
         return Some(false);
     }
+    if matches!(upper.as_str(), "COMMANDS" | "SUBCOMMANDS") {
+        return Some(true);
+    }
     if matches!(
         upper.as_str(),
         "OPTIONS" | "DESCRIPTION" | "FLAGS" | "ARGUMENTS" | "SWITCHES" | "PARAMETERS"
@@ -1072,6 +1087,12 @@ fn parse_man_page_options(man_text: &str) -> Vec<Entry> {
             in_option_section = is_opts;
             if is_opts {
                 saw_option_section = true;
+                let upper = trimmed.to_ascii_uppercase();
+                if matches!(upper.as_str(), "COMMANDS" | "SUBCOMMANDS") {
+                    filtered.push_str("\nCommands:\n");
+                } else {
+                    filtered.push_str("\nOptions:\n");
+                }
             }
             continue;
         }
@@ -1092,7 +1113,12 @@ fn parse_man_page_options(man_text: &str) -> Vec<Entry> {
 
     let mut entries: Vec<Entry> = parse_cli_help(&filtered)
         .into_iter()
-        .filter(|e| matches!(e.kind, EntryKind::Flag | EntryKind::Param))
+        .filter(|e| {
+            matches!(
+                e.kind,
+                EntryKind::Flag | EntryKind::Param | EntryKind::Subcmd
+            )
+        })
         .take(MAX_MAN_ENTRIES)
         .collect();
     for entry in &mut entries {
@@ -1207,10 +1233,16 @@ where
                     )
                 })));
     if needs_carapace {
+        let exe_name = Path::new(exe)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(exe);
         let mut c_args = [""; MAX_CHAIN_DEPTH + 3];
-        c_args[0] = exe;
+        c_args[0] = exe_name;
         c_args[1] = "export";
-        c_args[2..2 + clean_chain.len()].copy_from_slice(clean_chain);
+        c_args[2] = exe_name;
+        c_args[3..2 + clean_chain.len()].copy_from_slice(&clean_chain[1..]);
         let c_len = 2 + clean_chain.len() + 1; // trailing empty arg ""
         match run_cmd("carapace", &c_args[..c_len]) {
             CommandRunOutcome::Output(carapace_out) if !carapace_out.trim().is_empty() => {
@@ -1231,9 +1263,12 @@ where
                         }
                     }
                     for item in entries {
-                        seen.insert(item.text.to_ascii_lowercase());
+                        let norm_key = item.text.trim_end_matches('=').to_ascii_lowercase();
+                        if !seen.insert(norm_key) {
+                            continue;
+                        }
                         for alias in &item.aliases {
-                            let lower = alias.to_ascii_lowercase();
+                            let lower = alias.trim_end_matches('=').to_ascii_lowercase();
                             if !lower.starts_with('-') {
                                 seen.insert(format!("-{lower}"));
                             }
@@ -1242,7 +1277,7 @@ where
                         merged.push(item);
                     }
                     for item in extra_flags {
-                        if seen.insert(item.text.to_ascii_lowercase()) {
+                        if seen.insert(item.text.trim_end_matches('=').to_ascii_lowercase()) {
                             merged.push(item);
                         }
                     }
@@ -1807,7 +1842,18 @@ impl CliIntrospector {
         debug_assert!(!verified);
 
         let Some(saved_fp) = saved_fp else {
+            // Re-probe entries persisted without a fingerprint; if no probe result is available
+            // (e.g. virtual command or test noop probe), keep the cached entry.
+            let root = Self::root_exe(key).to_string();
+            let probed = (self.exe_probe)(raw_exe, cached_resolved.as_deref());
+            self.verified_roots.insert(root, probed.clone());
             if let Some(entry) = self.cache.get_mut(key) {
+                if let Some((resolved_path, current_fp)) = probed {
+                    entry.modified_nanos =
+                        fingerprint_executable_with_nanos(&resolved_path).map(|(_, n)| n);
+                    entry.resolved_exe = Some(resolved_path);
+                    entry.exe_fingerprint = Some(current_fp);
+                }
                 entry.verified = true;
                 return Some(entry.entries.clone());
             }
@@ -1825,14 +1871,22 @@ impl CliIntrospector {
 
         if let Some((resolved_path, current_fp)) = current {
             if current_fp == saved_fp {
-                if let Some(entry) = self.cache.get_mut(key) {
-                    entry.verified = true;
-                    if entry.resolved_exe.is_none() {
-                        entry.resolved_exe = Some(resolved_path);
+                let saved_nanos = self.cache.get(key).and_then(|e| e.modified_nanos);
+                let nanos_match = match saved_nanos {
+                    Some(sn) => fingerprint_executable_with_nanos(&resolved_path)
+                        .is_none_or(|(_, cn)| cn == sn),
+                    None => true,
+                };
+                if nanos_match {
+                    if let Some(entry) = self.cache.get_mut(key) {
+                        entry.verified = true;
+                        if entry.resolved_exe.is_none() {
+                            entry.resolved_exe = Some(resolved_path);
+                        }
+                        return Some(entry.entries.clone());
                     }
-                    return Some(entry.entries.clone());
+                    return None;
                 }
-                return None;
             }
         }
 
@@ -2074,13 +2128,16 @@ impl CliIntrospector {
                 } else {
                     PsHelpCacheEntry::MamlMiss
                 };
-                if !matches!(
-                    self.ps_help_cache.get(&resp.cmd_key),
-                    Some(PsHelpCacheEntry::Found(_))
-                ) {
+                let existing = self.ps_help_cache.get(&resp.cmd_key);
+                let should_insert = !matches!(existing, Some(PsHelpCacheEntry::Found(_)))
+                    && !(matches!(entry, PsHelpCacheEntry::MamlMiss)
+                        && matches!(existing, Some(PsHelpCacheEntry::NotFound)));
+                if should_insert {
                     self.ps_help_cache.insert(resp.cmd_key.clone(), entry);
                 }
-                self.ps_help_misses.push(resp.cmd_key);
+                if should_clear_pending {
+                    self.ps_help_misses.push(resp.cmd_key);
+                }
                 false
             }
         }
@@ -2118,11 +2175,15 @@ impl CliIntrospector {
                     } else {
                         (None, None)
                     };
+                let modified_nanos = resolved_exe
+                    .as_deref()
+                    .and_then(|p| fingerprint_executable_with_nanos(p).map(|(_, n)| n));
                 self.cache.insert(
                     cache_key,
                     CachedChainEntry {
                         resolved_exe,
                         exe_fingerprint,
+                        modified_nanos,
                         entries,
                         verified: true,
                     },
@@ -2212,13 +2273,32 @@ impl CliIntrospector {
         user_config: &UserConfig,
     ) -> usize {
         let available = Self::select_warm_priority_tools(col1_entries, user_config);
+        let to_warm: Vec<&str> = available
+            .into_iter()
+            .filter(|&tool| {
+                let key = Self::chain_key(&[tool]);
+                let Some(cached) = self.cache.get(&key) else {
+                    return true;
+                };
+                if cached.entries.is_empty() {
+                    return true;
+                }
+                let Some(saved_fp) = cached.exe_fingerprint else {
+                    return true;
+                };
+                match (self.exe_probe)(tool, cached.resolved_exe.as_deref()) {
+                    Some((_, current_fp)) => current_fp != saved_fp,
+                    None => false,
+                }
+            })
+            .collect();
 
         let dialect = self.dialect;
         let carapace_enabled = self.carapace_enabled;
         let man_enabled = self.man_enabled;
         let runner = Arc::clone(&self.runner);
         let exe_probe = Arc::clone(&self.exe_probe);
-        let results: Vec<(String, IntrospectOutcome, Option<ProbedExe>)> = available
+        let results: Vec<(String, IntrospectOutcome, Option<ProbedExe>)> = to_warm
             .par_iter()
             .map(|&tool| {
                 let chain = [tool];
@@ -2243,19 +2323,21 @@ impl CliIntrospector {
             if !outcome.timed_out && !outcome.entries.is_empty() {
                 self.pending_keys.remove(&key);
                 self.transient_timeouts.remove(&key);
-                let (resolved_exe, exe_fingerprint) = match probed {
+                let (resolved_exe, exe_fingerprint, modified_nanos) = match probed {
                     Some((path, fp)) => {
+                        let nanos = fingerprint_executable_with_nanos(&path).map(|(_, n)| n);
                         self.verified_roots
                             .insert(Self::root_exe(&key).to_string(), Some((path.clone(), fp)));
-                        (Some(path), Some(fp))
+                        (Some(path), Some(fp), nanos)
                     }
-                    None => (None, None),
+                    None => (None, None, None),
                 };
                 self.cache.insert(
                     key,
                     CachedChainEntry {
                         resolved_exe,
                         exe_fingerprint,
+                        modified_nanos,
                         entries: outcome.entries,
                         verified: true,
                     },
@@ -2362,9 +2444,19 @@ fn spawn_background_worker(
                     Err(_) => break,
                 }
             }
-            // Drain any additional queued requests so we always process the latest (LIFO) first
+            // Drain any additional queued requests, deduplicating by key and capping stack size.
             while let Ok(newer) = rx.try_recv() {
+                match &newer {
+                    BgRequest::Chain { cache_key, .. } => {
+                        stack.retain(|existing| match existing {
+                            BgRequest::Chain { cache_key: k, .. } => k != cache_key,
+                        });
+                    }
+                }
                 stack.push(newer);
+                if stack.len() > MAX_WORKER_STACK_SIZE {
+                    stack.remove(0);
+                }
             }
             if let Some(req) = stack.pop() {
                 let resp = match req {
@@ -2426,12 +2518,52 @@ fn spawn_ps_help_worker(
                 }
             }
             while let Ok(newer) = rx.try_recv() {
-                if matches!(newer, PsHelpRequest::ClearParsedCache) {
-                    stack.clear();
-                    parsed_maml_files.clear();
-                    fallback_scan_exhausted = false;
-                } else {
-                    stack.push(newer);
+                match newer {
+                    PsHelpRequest::ClearParsedCache => {
+                        stack.clear();
+                        parsed_maml_files.clear();
+                        fallback_scan_exhausted = false;
+                    }
+                    PsHelpRequest::Lookup {
+                        cmd_key,
+                        cmd_name,
+                        help_file,
+                        allow_subprocess,
+                        skip_maml,
+                        generation,
+                    } => {
+                        let mut merged_allow = allow_subprocess;
+                        let mut merged_help_file = help_file;
+                        let mut merged_skip_maml = skip_maml;
+                        if let Some(pos) = stack.iter().position(|existing| {
+                            matches!(existing, PsHelpRequest::Lookup { cmd_key: k, .. } if k == &cmd_key)
+                        }) {
+                            if let PsHelpRequest::Lookup {
+                                help_file: prev_hf,
+                                allow_subprocess: prev_sub,
+                                skip_maml: prev_skip,
+                                ..
+                            } = stack.remove(pos)
+                            {
+                                merged_allow |= prev_sub;
+                                merged_skip_maml &= prev_skip;
+                                if merged_help_file.is_none() {
+                                    merged_help_file = prev_hf;
+                                }
+                            }
+                        }
+                        stack.push(PsHelpRequest::Lookup {
+                            cmd_key,
+                            cmd_name,
+                            help_file: merged_help_file,
+                            allow_subprocess: merged_allow,
+                            skip_maml: merged_skip_maml,
+                            generation,
+                        });
+                        if stack.len() > MAX_WORKER_STACK_SIZE {
+                            stack.remove(0);
+                        }
+                    }
                 }
             }
             if let Some(req) = stack.pop() {
@@ -2801,15 +2933,15 @@ where
 
     let mut path_dirs_lazy = precollected_path_dirs;
     let mut probe_root = |exe: &str, cached_resolved: Option<&Path>| {
-        if let Some(resolved) = cached_resolved.filter(|p| is_safe_resolved_exe_path(p)) {
-            if let Some(fp) = fingerprint_executable_path(resolved) {
-                return Some((resolved.to_path_buf(), fp));
+        let dirs = path_dirs_lazy.get_or_insert_with(collect_session_path_dirs);
+        if let Some(resolved) = resolve_executable_in_dirs(exe, dirs) {
+            if let Some((fp, _)) = fingerprint_executable_with_nanos(&resolved) {
+                return Some((resolved, fp));
             }
         }
-        let dirs = path_dirs_lazy.get_or_insert_with(collect_session_path_dirs);
-        let resolved = resolve_executable_in_dirs(exe, dirs)?;
-        let fp = fingerprint_executable_path(&resolved)?;
-        Some((resolved, fp))
+        let resolved = cached_resolved.filter(|p| is_safe_resolved_exe_path(p))?;
+        let (fp, _) = fingerprint_executable_with_nanos(resolved)?;
+        Some((resolved.to_path_buf(), fp))
     };
 
     let mut cached_hit: Option<Vec<Entry>> = None;
@@ -2850,11 +2982,15 @@ where
                     Some((p, fp)) => (Some(p), Some(fp)),
                     None => (None, None),
                 };
+                let modified_nanos = resolved_exe
+                    .as_deref()
+                    .and_then(|p| fingerprint_executable_with_nanos(p).map(|(_, n)| n));
                 cache.insert(
                     key,
                     CachedChainEntry {
                         resolved_exe,
                         exe_fingerprint,
+                        modified_nanos,
                         entries: outcome.entries.clone(),
                         verified: true,
                     },
@@ -3460,6 +3596,7 @@ Options:
                 dialect: Some("posix".to_string()),
                 resolved_exe: None,
                 exe_fingerprint: Some((100, 200)),
+                modified_nanos: None,
                 entries: vec![Entry::new("old", "old", EntryKind::Subcmd, "")],
             },
         );
@@ -3470,6 +3607,7 @@ Options:
                 dialect: Some("pwsh".to_string()),
                 resolved_exe: None,
                 exe_fingerprint: Some((555, 999)),
+                modified_nanos: None,
                 entries: vec![Entry::new("$env:TEMP", "$env:TEMP", EntryKind::Var, "")],
             },
         );
@@ -3480,6 +3618,7 @@ Options:
                 dialect: Some("posix".to_string()),
                 resolved_exe: Some(PathBuf::from("/fake/bin/uninstalled_bin")),
                 exe_fingerprint: Some((100, 200)),
+                modified_nanos: None,
                 entries: vec![Entry::new("gone", "gone", EntryKind::Subcmd, "")],
             },
         );
@@ -3490,6 +3629,7 @@ Options:
                 dialect: Some("posix".to_string()),
                 resolved_exe: Some(PathBuf::from("/fake/bin/upgraded_bin")),
                 exe_fingerprint: Some((100, 200)),
+                modified_nanos: None,
                 entries: vec![Entry::new("old-bin", "old-bin", EntryKind::Subcmd, "")],
             },
         );
@@ -3500,6 +3640,7 @@ Options:
                 dialect: Some("posix".to_string()),
                 resolved_exe: Some(PathBuf::from("/fake/bin/fresh_bin")),
                 exe_fingerprint: Some((555, 999)),
+                modified_nanos: None,
                 entries: vec![Entry::new("ok", "ok", EntryKind::Subcmd, "")],
             },
         );
@@ -3783,6 +3924,7 @@ Options:
             dialect: Some("posix".to_string()),
             resolved_exe: Some(fake_exe.clone()),
             exe_fingerprint: Some((10, 20)),
+            modified_nanos: None,
             entries: vec![Entry::new("--help", "--help", EntryKind::Flag, "Help")],
         };
         let poisoned = HashMap::from([
@@ -4421,6 +4563,7 @@ Options:
                     dialect: Some("posix".to_string()),
                     resolved_exe: Some(PathBuf::from(format!("/fake/bin/tool_{idx}"))),
                     exe_fingerprint: Some((1000 + idx as u64, 500 + idx as u64)),
+                    modified_nanos: None,
                     entries: vec![Entry::new(
                         format!("--opt-{idx}"),
                         format!("--opt-{idx}"),
@@ -4437,6 +4580,7 @@ Options:
                 dialect: Some("posix".to_string()),
                 resolved_exe: Some(PathBuf::from("/fake/bin/tool_0")),
                 exe_fingerprint: Some((1000, 500)),
+                modified_nanos: None,
                 entries: vec![Entry::new("--sub-opt", "--sub-opt", EntryKind::Flag, "Sub")],
             },
         );
@@ -4937,5 +5081,175 @@ Options:
             "timeout hung waiting for grandchild pipe: {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn test_ps_help_not_found_does_not_downgrade_and_miss_respects_pending_upgrade() {
+        let mut introspector =
+            CliIntrospector::with_runner(ShellDialect::PowerShell, None, |_, _| None);
+        introspector.has_ps_help_runner = true;
+        introspector
+            .ps_help_pending
+            .insert("get-foo".to_string(), true);
+
+        // Earlier MAML miss arriving while an upgraded subprocess request is pending
+        assert!(!introspector.record_ps_help(PsHelpResponse {
+            cmd_key: "get-foo".to_string(),
+            help: None,
+            extra_entries: Vec::new(),
+            tried_subprocess: false,
+            allow_subprocess: false,
+            generation: introspector.ps_help_generation,
+        }));
+        assert!(introspector.take_ps_help_misses().is_empty());
+
+        // Subprocess miss completes and records NotFound
+        assert!(!introspector.record_ps_help(PsHelpResponse {
+            cmd_key: "get-foo".to_string(),
+            help: None,
+            extra_entries: Vec::new(),
+            tried_subprocess: true,
+            allow_subprocess: true,
+            generation: introspector.ps_help_generation,
+        }));
+        assert_eq!(introspector.take_ps_help_misses(), vec!["get-foo"]);
+        assert!(matches!(
+            introspector.ps_help_cache.get("get-foo"),
+            Some(PsHelpCacheEntry::NotFound)
+        ));
+
+        // Stale MAML miss must never downgrade NotFound back to MamlMiss
+        assert!(!introspector.record_ps_help(PsHelpResponse {
+            cmd_key: "get-foo".to_string(),
+            help: None,
+            extra_entries: Vec::new(),
+            tried_subprocess: false,
+            allow_subprocess: false,
+            generation: introspector.ps_help_generation,
+        }));
+        assert!(matches!(
+            introspector.ps_help_cache.get("get-foo"),
+            Some(PsHelpCacheEntry::NotFound)
+        ));
+    }
+
+    #[test]
+    fn test_carapace_basename_dedup_man_depth3_and_cache_cap() {
+        let seen_carapace = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_ref = Arc::clone(&seen_carapace);
+        let run = move |exe: &str, args: &[&str]| {
+            if exe == "carapace" {
+                seen_ref.lock().unwrap().push(args.join(" "));
+                CommandRunOutcome::Output(
+                    r#"{"values":[{"value":"--output=","display":"--output","description":"Out","tag":"flags"},{"value":"--extra","display":"--extra","description":"Extra","tag":"flags"}]}"#.to_string(),
+                )
+            } else {
+                CommandRunOutcome::Output("Options:\n  --output <PATH>  Output path\n".to_string())
+            }
+        };
+        let abs_tool = if cfg!(windows) {
+            r"C:\Tools\mytool.exe"
+        } else {
+            "/usr/bin/mytool"
+        };
+        let out = introspect_cli_chain_with_fallbacks(
+            &[abs_tool, "sub"],
+            ShellDialect::Posix,
+            true,
+            false,
+            &run,
+        );
+        assert_eq!(
+            seen_carapace.lock().unwrap().as_slice(),
+            &["mytool export mytool sub "]
+        );
+        assert_eq!(
+            out.entries
+                .iter()
+                .filter(|e| e.text.trim_end_matches('=') == "--output")
+                .count(),
+            1
+        );
+        assert!(out.entries.iter().any(|e| e.text == "--extra"));
+
+        assert_eq!(
+            man_page_for_chain(&["docker", "compose", "up"]).as_deref(),
+            Some("docker-compose-up")
+        );
+        let man_entries = parse_man_page_options(
+            "COMMANDS\n  up    Start containers\nOPTIONS\n  -d    Detached mode\n",
+        );
+        assert!(man_entries
+            .iter()
+            .any(|e| e.text == "up" && e.kind == EntryKind::Subcmd));
+        assert!(man_entries
+            .iter()
+            .any(|e| e.text == "-d" && e.kind == EntryKind::Flag));
+
+        let mut big_cache = HashMap::new();
+        for i in 0..(MAX_CLI_CACHE_ENTRIES + 50) {
+            big_cache.insert(
+                format!("cmd_{i}"),
+                CachedChainEntry {
+                    resolved_exe: None,
+                    exe_fingerprint: Some((i as u64, 1)),
+                    modified_nanos: None,
+                    entries: vec![Entry::new("--x", "--x", EntryKind::Flag, "")],
+                    verified: true,
+                },
+            );
+        }
+        let temp_dir = env::temp_dir().join(format!("zpane_test_cache_cap_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        let cache_file = temp_dir.join("cli_cache_posix.json");
+        save_cli_disk_cache_to(&cache_file, ShellDialect::Posix, &big_cache);
+        let loaded = load_cli_disk_cache_from(&cache_file, ShellDialect::Posix);
+        assert_eq!(loaded.len(), MAX_CLI_CACHE_ENTRIES);
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_warm_skips_fresh_cached_entries() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let mut introspector = CliIntrospector::with_runner_and_probe(
+            ShellDialect::Posix,
+            None,
+            |exe, _| Some((PathBuf::from(format!("/bin/{exe}")), (42, 100))),
+            move |_, _| {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                Some("Options:\n  --help  Show help\n".to_string())
+            },
+        );
+        let tools = vec![Entry::new("git", "git", EntryKind::Cli, "")];
+        assert_eq!(introspector.warm_priority_tools(&tools), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(introspector.warm_priority_tools(&tools), 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_default_exe_probe_prefers_path_order_over_cached_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let base =
+            env::temp_dir().join(format!("zpane_test_exe_probe_order_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let d1 = base.join("d1");
+        let d2 = base.join("d2");
+        fs::create_dir_all(&d1).unwrap();
+        fs::create_dir_all(&d2).unwrap();
+        let b1 = d1.join("mybin");
+        let b2 = d2.join("mybin");
+        fs::write(&b1, b"new").unwrap();
+        fs::write(&b2, b"old").unwrap();
+        fs::set_permissions(&b1, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&b2, fs::Permissions::from_mode(0o755)).unwrap();
+        let probe = default_exe_probe(Arc::from(vec![d1, d2].into_boxed_slice()));
+        let (resolved, _) = probe("mybin", Some(&b2)).expect("probe result");
+        assert_eq!(resolved, b1);
+        let _ = fs::remove_dir_all(&base);
     }
 }
