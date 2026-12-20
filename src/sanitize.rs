@@ -18,10 +18,11 @@ pub const fn is_bidi_control(c: char) -> bool {
     )
 }
 
-/// Zero-width space / non-joiner / joiner characters that hide content from reviewers.
+/// Zero-width space / non-joiner / joiner / word-joiner / BOM characters that hide content
+/// from reviewers.
 #[inline]
 pub const fn is_zero_width(c: char) -> bool {
-    matches!(c, '\u{200b}'..='\u{200d}')
+    matches!(c, '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}')
 }
 
 /// C0/DEL/C1 controls, BiDi format controls, and Unicode line/paragraph separators.
@@ -260,51 +261,77 @@ pub fn strip_help_text_escapes(text: &str) -> Cow<'_, str> {
     }
 
     let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            match chars.peek().copied() {
-                Some('[') => {
-                    chars.next();
-                    let mut count = 0usize;
-                    while let Some(&next) = chars.peek() {
-                        if next == '\n' || next == '\r' || count >= 64 {
-                            break;
-                        }
-                        chars.next();
-                        count += 1;
-                        if ('@'..='~').contains(&next) {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    chars.next();
-                    let mut count = 0usize;
-                    while let Some(&next) = chars.peek() {
-                        if next == '\n' || next == '\r' || count >= 256 {
-                            break;
-                        }
-                        let Some(c) = chars.next() else {
-                            break;
-                        };
-                        count += 1;
-                        if c == '\x07' {
-                            break;
-                        }
-                        if c == '\x1b' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                Some(next) if next != '\n' && next != '\r' => {
-                    chars.next();
-                }
-                _ => {}
+    let mut byte_idx = 0usize;
+    let bytes = text.as_bytes();
+    while byte_idx < bytes.len() {
+        let Some(ch) = text[byte_idx..].chars().next() else {
+            break;
+        };
+        if ch == '\x1b' || ('\u{0080}'..='\u{009f}').contains(&ch) {
+            if let Some((esc_bytes, _)) = next_escape_seq_len(&text[byte_idx..]) {
+                byte_idx += esc_bytes;
+                continue;
             }
-        } else if ch == '\r' {
-            if chars.peek() == Some(&'\n') {
+            if ch == '\x1b' {
+                match bytes.get(byte_idx + 1).copied() {
+                    Some(0x1b) => {
+                        // Drop only the leading ESC so a following CSI/OSC/etc. is parsed cleanly.
+                        byte_idx += 1;
+                    }
+                    Some(b'[') => {
+                        // Unterminated CSI: skip up to 64 non-CR/LF chars (stopping at @..=~).
+                        byte_idx += 2;
+                        let mut count = 0usize;
+                        while byte_idx < bytes.len() && count < 64 {
+                            let Some(next) = text[byte_idx..].chars().next() else {
+                                break;
+                            };
+                            if next == '\n' || next == '\r' || next == '\x1b' {
+                                break;
+                            }
+                            byte_idx += next.len_utf8();
+                            count += 1;
+                            if ('@'..='~').contains(&next) {
+                                break;
+                            }
+                        }
+                    }
+                    Some(b']') => {
+                        // Unterminated OSC: skip up to 256 chars, stopping before CR/LF or a new ESC.
+                        byte_idx += 2;
+                        let mut count = 0usize;
+                        while byte_idx < bytes.len() && count < 256 {
+                            let Some(next) = text[byte_idx..].chars().next() else {
+                                break;
+                            };
+                            if next == '\n' || next == '\r' || next == '\x1b' {
+                                break;
+                            }
+                            byte_idx += next.len_utf8();
+                            count += 1;
+                            if next == '\x07' {
+                                break;
+                            }
+                        }
+                    }
+                    Some(b) if (0x20..=0x7e).contains(&b) => {
+                        byte_idx += 2;
+                    }
+                    _ => {
+                        byte_idx += 1;
+                    }
+                }
+                continue;
+            }
+            byte_idx += ch.len_utf8();
+            if !is_unsafe_help_char(ch) {
+                out.push(ch);
+            }
+            continue;
+        }
+        byte_idx += ch.len_utf8();
+        if ch == '\r' {
+            if bytes.get(byte_idx) == Some(&b'\n') {
                 out.push('\r');
             }
         } else if !is_unsafe_help_char(ch) {
@@ -344,6 +371,8 @@ mod tests {
         assert!(is_unsafe_display_char('\u{200b}'));
         assert!(is_unsafe_display_char('\u{200c}'));
         assert!(is_unsafe_display_char('\u{200d}'));
+        assert!(is_unsafe_display_char('\u{2060}'));
+        assert!(is_unsafe_display_char('\u{feff}'));
         assert!(!is_unsafe_display_char('\u{200a}'));
         assert!(!is_unsafe_display_char('x'));
     }
@@ -447,5 +476,14 @@ mod tests {
             strip_help_text_escapes("\x1b[1mBold\x1b[0m \x1b]0;t\x07text\rover\u{200b}\u{202e}x\0"),
             "Bold textoverx"
         );
+    }
+
+    #[test]
+    fn strip_help_text_handles_c1_dcs_double_esc_and_unterminated_osc_before_csi() {
+        assert_eq!(strip_help_text_escapes("\u{009b}31mRED\u{009b}0m"), "RED");
+        assert_eq!(strip_help_text_escapes("a\u{009d}0;title\u{009c}b"), "ab");
+        assert_eq!(strip_help_text_escapes("a\x1bPdcs\x1b\\b"), "ab");
+        assert_eq!(strip_help_text_escapes("\x1b\x1b[31mred"), "red");
+        assert_eq!(strip_help_text_escapes("\x1b]0;foo\x1b[31mbar"), "bar");
     }
 }

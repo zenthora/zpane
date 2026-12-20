@@ -68,9 +68,9 @@ impl PaneList {
         self.recompute_full();
     }
 
-    /// Mutates entries matching `predicate` in place without cloning the backing list or
-    /// recomputing fuzzy matches. Intended for metadata updates (such as descriptions and child
-    /// docs) that preserve entry identity, labels, and ordering.
+    /// Mutates entries matching `predicate` in place without cloning the backing list.
+    /// When a filter is active and any entry changed, recomputes filtered matches while
+    /// preserving the currently selected entry if it still matches.
     pub fn mutate_entries_in_place(
         &mut self,
         mut predicate: impl FnMut(&Entry) -> bool,
@@ -83,6 +83,16 @@ impl PaneList {
                 changed = true;
             }
         }
+        if changed && self.has_active_filter {
+            let prev_entry_idx = self.filtered.get(self.sel_idx).map(|m| m.entry_idx);
+            self.recompute_full();
+            if let Some(prev_idx) = prev_entry_idx {
+                if let Some(new_pos) = self.filtered.iter().position(|m| m.entry_idx == prev_idx) {
+                    self.sel_idx = new_pos;
+                    self.clamp_sel();
+                }
+            }
+        }
         changed
     }
 
@@ -91,6 +101,10 @@ impl PaneList {
             return;
         }
         self.filter.push(ch);
+        if self.has_active_filter && self.filter_matches_last_query() {
+            self.clamp_sel();
+            return;
+        }
         self.sel_idx = 0;
         self.scroll_idx = 0;
         self.recompute_after_push();
@@ -98,12 +112,28 @@ impl PaneList {
 
     pub fn pop_filter_char(&mut self) -> bool {
         if self.filter.pop().is_some() {
+            if self.has_active_filter && self.filter_matches_last_query() {
+                self.clamp_sel();
+                return true;
+            }
             self.sel_idx = 0;
             self.scroll_idx = 0;
             self.recompute_full();
             true
         } else {
             false
+        }
+    }
+
+    fn filter_matches_last_query(&self) -> bool {
+        let q = self.filter.trim();
+        if q.is_empty() || self.last_query_lower.is_empty() {
+            return false;
+        }
+        if q.is_ascii() {
+            q.eq_ignore_ascii_case(&self.last_query_lower)
+        } else {
+            q.to_lowercase() == self.last_query_lower
         }
     }
 
@@ -189,6 +219,12 @@ impl PaneList {
             .reserve(self.entries.len().saturating_mul(q_len.min(16)).min(65_536));
 
         let mut desc_scratch = String::new();
+        let mut desc_lower_scratch = String::new();
+        let mut scratch = FuzzyScratch {
+            positions_arena: &mut self.positions_arena,
+            desc_scratch: &mut desc_scratch,
+            desc_lower_scratch: &mut desc_lower_scratch,
+        };
         for (idx, entry) in self.entries.iter().enumerate() {
             if let Some((score, pos_start, pos_len)) = fuzzy_match_precomputed(
                 &entry.label,
@@ -196,8 +232,7 @@ impl PaneList {
                 q_chars,
                 &q_lower,
                 q_is_ascii,
-                &mut self.positions_arena,
-                &mut desc_scratch,
+                &mut scratch,
             ) {
                 self.filtered.push(FilteredEntry {
                     entry_idx: idx as u32,
@@ -236,6 +271,12 @@ impl PaneList {
         );
 
         let mut desc_scratch = String::new();
+        let mut desc_lower_scratch = String::new();
+        let mut scratch = FuzzyScratch {
+            positions_arena: &mut self.positions_arena,
+            desc_scratch: &mut desc_scratch,
+            desc_lower_scratch: &mut desc_lower_scratch,
+        };
         for prev in &self.filtered {
             let entry = &self.entries[prev.entry_idx as usize];
             if let Some((score, pos_start, pos_len)) = fuzzy_match_precomputed(
@@ -244,8 +285,7 @@ impl PaneList {
                 q_chars,
                 &q_lower,
                 q_is_ascii,
-                &mut self.positions_arena,
-                &mut desc_scratch,
+                &mut scratch,
             ) {
                 self.filtered_scratch.push(FilteredEntry {
                     entry_idx: prev.entry_idx,
@@ -328,6 +368,9 @@ impl PaneList {
         };
         if let Some(pos) = pos {
             self.sel_idx = pos;
+            if self.scroll_idx > self.sel_idx {
+                self.scroll_idx = self.sel_idx;
+            }
             true
         } else {
             false
@@ -442,6 +485,12 @@ fn score_boundary(prev_orig: char, cur_orig: char) -> i32 {
     }
 }
 
+struct FuzzyScratch<'a> {
+    positions_arena: &'a mut Vec<usize>,
+    desc_scratch: &'a mut String,
+    desc_lower_scratch: &'a mut String,
+}
+
 /// Computes fuzzy subsequence match score and appends matched char indices into `positions_arena`.
 fn fuzzy_match_precomputed(
     label: &str,
@@ -449,9 +498,11 @@ fn fuzzy_match_precomputed(
     q_chars: &[char],
     q_lower_str: &str,
     q_is_ascii: bool,
-    positions_arena: &mut Vec<usize>,
-    desc_scratch: &mut String,
+    scratch: &mut FuzzyScratch<'_>,
 ) -> Option<(i32, usize, usize)> {
+    let positions_arena = &mut *scratch.positions_arena;
+    let desc_scratch = &mut *scratch.desc_scratch;
+    let desc_lower_scratch = &mut *scratch.desc_lower_scratch;
     let q_len = q_chars.len();
     if q_len == 0 {
         return Some((0, 0, 0));
@@ -501,7 +552,9 @@ fn fuzzy_match_precomputed(
                                 score += 10;
                                 if i == 0 {
                                     score += 45;
-                                } else if i == 1 && (first_byte == b'-' || first_byte == b'$') {
+                                } else if (i == 1 && (first_byte == b'-' || first_byte == b'$'))
+                                    || (i == 2 && first_byte == b'-' && l_bytes[1] == b'-')
+                                {
                                     score += 42;
                                 }
 
@@ -572,6 +625,7 @@ fn fuzzy_match_precomputed(
         let mut score: i32 = 0;
         let mut prev_match_vis_idx: Option<usize> = None;
         let mut first_vis_char: char = '\0';
+        let mut second_vis_char: char = '\0';
         let mut prev_vis_orig: char = '\0';
         let mut vis_char_len: usize = 0;
 
@@ -609,6 +663,8 @@ fn fuzzy_match_precomputed(
             let vis_i = vis_char_len;
             if vis_i == 0 {
                 first_vis_char = cur_orig;
+            } else if vis_i == 1 {
+                second_vis_char = cur_orig;
             }
             vis_char_len = vis_i + 1;
 
@@ -630,7 +686,9 @@ fn fuzzy_match_precomputed(
                     score += 10;
                     if vis_i == 0 {
                         score += 45;
-                    } else if vis_i == 1 && (first_vis_char == '-' || first_vis_char == '$') {
+                    } else if (vis_i == 1 && (first_vis_char == '-' || first_vis_char == '$'))
+                        || (vis_i == 2 && first_vis_char == '-' && second_vis_char == '-')
+                    {
                         score += 42;
                     }
 
@@ -673,8 +731,12 @@ fn fuzzy_match_precomputed(
         if contains_ignore_ascii_case(desc_target, q_lower_str.as_bytes()) {
             return Some((5, 0, 0));
         }
-    } else if desc_target.to_lowercase().contains(q_lower_str) {
-        return Some((5, 0, 0));
+    } else {
+        desc_lower_scratch.clear();
+        desc_lower_scratch.extend(desc_target.chars().flat_map(char::to_lowercase));
+        if desc_lower_scratch.contains(q_lower_str) {
+            return Some((5, 0, 0));
+        }
     }
 
     None
@@ -1099,5 +1161,66 @@ mod tests {
             Some("Gets services on the computer.")
         );
         assert!(!pane.mutate_entries_in_place(|e| e.text == "Nope", |_| {}));
+    }
+
+    #[test]
+    fn test_mutate_entries_in_place_recomputes_active_filter_for_new_desc_match() {
+        let entries = vec![
+            Entry::new("Get-Process", "Get-Process", EntryKind::Cmdlet, "Module"),
+            Entry::new("Get-Service", "Get-Service", EntryKind::Cmdlet, "Module"),
+        ];
+        let mut pane = PaneList::new(entries);
+        for ch in "memory".chars() {
+            pane.push_filter_char(ch);
+        }
+        assert_eq!(pane.visible_len(), 0);
+
+        let changed = pane.mutate_entries_in_place(
+            |e| e.text == "Get-Process",
+            |e| e.desc = "Inspect memory usage.".to_string(),
+        );
+        assert!(changed);
+        assert_eq!(pane.visible_len(), 1);
+        assert_eq!(
+            pane.selected().map(|e| e.text.as_str()),
+            Some("Get-Process")
+        );
+    }
+
+    #[test]
+    fn test_trailing_space_stability_double_dash_bonus_and_scroll_clamp() {
+        let mut pane = PaneList::new(sample_entries());
+        pane.push_filter_char('g');
+        pane.move_down();
+        assert_eq!(pane.sel_idx(), 1);
+        pane.push_filter_char(' ');
+        assert_eq!(pane.sel_idx(), 1);
+        assert!(pane.pop_filter_char());
+        assert_eq!(pane.sel_idx(), 1);
+
+        let mut arena = Vec::new();
+        let mut ds = String::new();
+        let mut dls = String::new();
+        let mut scratch = FuzzyScratch {
+            positions_arena: &mut arena,
+            desc_scratch: &mut ds,
+            desc_lower_scratch: &mut dls,
+        };
+        let s_long =
+            fuzzy_match_precomputed("--verbose", "", &['v', 'e', 'r'], "ver", true, &mut scratch)
+                .unwrap()
+                .0;
+        let s_short =
+            fuzzy_match_precomputed("-verbose", "", &['v', 'e', 'r'], "ver", true, &mut scratch)
+                .unwrap()
+                .0;
+        assert_eq!(s_long, s_short - 1);
+
+        let mut pane2 = PaneList::new(sample_entries());
+        pane2.scroll_idx = 2;
+        pane2.sel_idx = 2;
+        assert!(pane2.select_first_matching(|e| e.text == "git"));
+        assert_eq!(pane2.sel_idx(), 0);
+        assert_eq!(pane2.scroll_idx(), 0);
     }
 }

@@ -12,7 +12,7 @@ use crate::shell::{
     format_custom_value_token, is_safe_unquoted_char, is_safe_unquoted_token,
     is_valid_single_quoted, quote_literal_for_dialect, sanitize_initial_buffer,
     sanitize_literal_value_text, split_buffer_at_cursor, split_pipeline_prefix_for_dialect,
-    tokenize_shell_words_for_dialect,
+    tokenize_shell_words_for_dialect, unquote_shell_word_for_dialect,
 };
 pub use crate::shell::{split_pipeline_prefix, tokenize_shell_words};
 use crate::ui::{
@@ -191,7 +191,11 @@ fn is_safe_entry_for_emit(entry: &Entry, dialect: ShellDialect) -> bool {
             || is_safe_variable_token(&entry.text, dialect))
 }
 
-fn join_command_tokens_cow(pipeline_prefix: Option<&str>, tokens: &[Cow<'_, str>]) -> String {
+fn join_command_tokens_cow(
+    pipeline_prefix: Option<&str>,
+    tokens: &[Cow<'_, str>],
+    dialect: ShellDialect,
+) -> String {
     let prefix_clean = pipeline_prefix
         .map(strip_disallowed_controls)
         .filter(|s| !s.is_empty());
@@ -204,43 +208,64 @@ fn join_command_tokens_cow(pipeline_prefix: Option<&str>, tokens: &[Cow<'_, str>
         out.push_str(prefix);
     }
 
-    let mut prev_tok: Option<&str> = None;
+    let mut has_prev = false;
+    let mut prev_starts_with_dash = false;
+    let mut prev_ends_with_eq = false;
+    let mut prev_ends_with_colon = false;
     for tok in tokens {
         let clean = strip_disallowed_controls(tok.as_ref());
         let tok_str = clean.as_ref();
         if tok_str.is_empty() {
             continue;
         }
-        if prev_tok.is_none() {
+        if !has_prev {
             if !out.is_empty() {
                 out.push(' ');
             }
             out.push_str(tok_str);
-            prev_tok = Some(tok.as_ref());
-            continue;
-        }
-        let prev = prev_tok.unwrap_or("");
-        let prev_is_param_eq = prev.starts_with('-') && prev.ends_with('=');
-        let prev_is_param_colon = prev.starts_with('-') && prev.ends_with(':');
-        let is_ps_switch_val = prev.starts_with('-') && tok_str.starts_with(":$");
+            has_prev = true;
+        } else {
+            let prev_is_param_eq = prev_starts_with_dash && prev_ends_with_eq;
+            let prev_is_param_colon = prev_starts_with_dash && prev_ends_with_colon;
+            let is_ps_switch_val =
+                dialect.is_powershell() && prev_starts_with_dash && tok_str.starts_with(":$");
 
-        if prev_is_param_eq && !tok_str.starts_with('-') {
-            out.push_str(tok_str);
-        } else if prev_is_param_colon && !tok_str.starts_with('-') {
-            if let Some(rest) = tok_str.strip_prefix(':') {
-                out.push_str(rest);
+            if prev_is_param_eq && tok_str != "--" {
+                out.push_str(tok_str);
+            } else if prev_is_param_colon && tok_str != "--" {
+                if let Some(rest) = tok_str.strip_prefix(':') {
+                    out.push_str(rest);
+                } else {
+                    out.push_str(tok_str);
+                }
+            } else if is_ps_switch_val {
+                out.push_str(tok_str);
             } else {
+                out.push(' ');
                 out.push_str(tok_str);
             }
-        } else if is_ps_switch_val {
-            out.push_str(tok_str);
-        } else {
-            out.push(' ');
-            out.push_str(tok_str);
         }
-        prev_tok = Some(tok.as_ref());
+        prev_starts_with_dash = tok_str.starts_with('-');
+        prev_ends_with_eq = tok_str.ends_with('=');
+        prev_ends_with_colon = tok_str.ends_with(':');
     }
     out
+}
+
+fn strip_trailing_chain_operator(prefix: &str, dialect: ShellDialect) -> Option<&str> {
+    let trimmed = prefix.trim_end();
+    let no_pipe_amp = matches!(dialect, ShellDialect::PowerShell | ShellDialect::Nushell);
+    let op_len = if trimmed.ends_with("||")
+        || trimmed.ends_with("&&")
+        || (!no_pipe_amp && trimmed.ends_with("|&"))
+    {
+        2
+    } else if trimmed.ends_with('|') || trimmed.ends_with(';') {
+        1
+    } else {
+        return None;
+    };
+    Some(trimmed[..trimmed.len() - op_len].trim_end())
 }
 
 fn split_inline_param_value(token: &str) -> Option<(&str, &str)> {
@@ -271,12 +296,22 @@ fn token_matches_entry(token: &str, entry: &Entry) -> bool {
             && entry.aliases.iter().any(|a| a.eq_ignore_ascii_case(token)))
 }
 
-fn select_best_matching(pane: &mut PaneList, token: &str) -> bool {
+fn select_best_matching(pane: &mut PaneList, token: &str, dialect: ShellDialect) -> bool {
+    let unquoted = unquote_shell_word_for_dialect(token, dialect);
+    let candidate = unquoted.as_ref();
     pane.select_first_matching(|it| it.text == token)
+        || (candidate != token && pane.select_first_matching(|it| it.text == candidate))
         || pane.select_first_matching(|it| it.text.eq_ignore_ascii_case(token))
+        || (candidate != token
+            && pane.select_first_matching(|it| it.text.eq_ignore_ascii_case(candidate)))
         || pane.select_first_matching(|it| {
             it.kind == EntryKind::Subcmd && it.aliases.iter().any(|a| a.eq_ignore_ascii_case(token))
         })
+        || (candidate != token
+            && pane.select_first_matching(|it| {
+                it.kind == EntryKind::Subcmd
+                    && it.aliases.iter().any(|a| a.eq_ignore_ascii_case(candidate))
+            }))
         || pane.select_first_matching(|it| it.matches_parameter_token(token))
 }
 
@@ -445,6 +480,13 @@ impl CommandLine {
         }
     }
 
+    fn clear_pending_seeds(&mut self) {
+        self.pending_pane2_seed = None;
+        self.pending_pane2_reselect = None;
+        self.pending_inline_pane3_seed = None;
+        self.pending_pane3_seeds.clear();
+    }
+
     fn commit_pane1_entry(&mut self, p1: &Entry, dialect: ShellDialect) {
         if !is_safe_entry_for_emit(p1, dialect) {
             return;
@@ -457,6 +499,7 @@ impl CommandLine {
             self.tokens.truncate(1);
             self.subcmd_chain.clear();
             self.subcmd_token_indices.clear();
+            self.clear_pending_seeds();
             self.tokens_rev += 1;
         }
     }
@@ -492,10 +535,7 @@ impl CommandLine {
     }
 
     fn pop_token(&mut self) -> Option<(String, Option<String>)> {
-        self.pending_pane2_seed = None;
-        self.pending_pane2_reselect = None;
-        self.pending_inline_pane3_seed = None;
-        self.pending_pane3_seeds.clear();
+        self.clear_pending_seeds();
         let popped_idx = self.tokens.len().checked_sub(1)?;
         let popped = self.tokens.pop()?;
         self.tokens_rev += 1;
@@ -600,7 +640,7 @@ impl CommandLine {
             }
         }
 
-        join_command_tokens_cow(self.pipeline_prefix.as_deref(), &out)
+        join_command_tokens_cow(self.pipeline_prefix.as_deref(), &out, dialect)
     }
 
     fn assemble(
@@ -737,8 +777,8 @@ fn expand_runtime_entries_cached(
     out
 }
 
-fn history_command_chain(cmd: &str) -> Vec<&str> {
-    let (_, segment) = split_pipeline_prefix(cmd);
+fn history_command_chain(cmd: &str, dialect: ShellDialect) -> Vec<&str> {
+    let (_, segment) = split_pipeline_prefix_for_dialect(cmd, dialect);
     segment
         .split_whitespace()
         .take_while(|tok| {
@@ -748,9 +788,9 @@ fn history_command_chain(cmd: &str) -> Vec<&str> {
         .collect()
 }
 
-fn primary_exe_for_entry(entry: &Entry) -> &str {
+fn primary_exe_for_entry(entry: &Entry, dialect: ShellDialect) -> &str {
     if entry.kind == EntryKind::History {
-        let (_, segment) = split_pipeline_prefix(entry.text.as_str());
+        let (_, segment) = split_pipeline_prefix_for_dialect(entry.text.as_str(), dialect);
         segment
             .split_whitespace()
             .next()
@@ -792,6 +832,7 @@ fn resolve_pane2_entries<I: Introspect>(
     tokens: &[String],
     subcmd_chain: &[String],
     introspector: &mut I,
+    dialect: ShellDialect,
 ) -> (Vec<Entry>, Option<String>) {
     let Some(p1) = pane1_entry else {
         return (Vec::new(), None);
@@ -807,7 +848,7 @@ fn resolve_pane2_entries<I: Introspect>(
                 return (nested.children.clone(), None);
             }
         }
-        let p1_exe = primary_exe_for_entry(p1);
+        let p1_exe = primary_exe_for_entry(p1, dialect);
         let mut chain: Vec<&str> = Vec::with_capacity(1 + subcmd_chain.len());
         chain.push(p1_exe);
         chain.extend(subcmd_chain.iter().map(String::as_str));
@@ -823,7 +864,7 @@ fn resolve_pane2_entries<I: Introspect>(
     }
 
     if p1.kind == EntryKind::History {
-        let chain = history_command_chain(&p1.text);
+        let chain = history_command_chain(&p1.text, dialect);
         if chain.is_empty() {
             return (Vec::new(), None);
         }
@@ -905,9 +946,7 @@ fn sanitize_catalog_entries(
     dialect: ShellDialect,
     runtime_ctx: &RuntimeContext,
 ) {
-    let mut i = 0;
-    while i < entries.len() {
-        let entry = &mut entries[i];
+    entries.retain_mut(|entry| {
         if entry.is_scope_root() {
             if entry.text == "./" && !runtime_ctx.cwd_entries.is_empty() {
                 entry.children = runtime_ctx.cwd_path_entries_for_dialect(false, dialect);
@@ -915,29 +954,25 @@ fn sanitize_catalog_entries(
                 let in_var_scope = matches!(entry.kind, EntryKind::Env | EntryKind::Var);
                 sanitize_scope_children(&mut entry.children, dialect, in_var_scope);
             }
-            i += 1;
-            continue;
+            return true;
         }
         if matches!(entry.kind, EntryKind::Env | EntryKind::Var) {
             if let Some(safe_tok) = sanitize_variable_token(&entry.text, dialect) {
                 entry.text = safe_tok;
                 sanitize_scope_children(&mut entry.children, dialect, true);
-                i += 1;
-            } else {
-                entries.swap_remove(i);
+                return true;
             }
-            continue;
+            return false;
         }
         if has_disallowed_control(&entry.text) {
             let cleaned = strip_disallowed_controls(&entry.text);
             if cleaned.trim().is_empty() {
-                entries.swap_remove(i);
-                continue;
+                return false;
             }
             entry.text = cleaned.into_owned();
         }
-        i += 1;
-    }
+        true
+    });
 }
 
 fn resolve_pane3_entries<I: Introspect>(
@@ -956,7 +991,7 @@ fn resolve_pane3_entries<I: Introspect>(
         return Vec::new();
     }
 
-    let p1_exe = primary_exe_for_entry(p1);
+    let p1_exe = primary_exe_for_entry(p1, cache.dialect);
     let mut entries = Vec::new();
     let cleaned_filter = strip_disallowed_controls(pane3_filter);
     let trimmed_input = cleaned_filter.trim();
@@ -1044,6 +1079,7 @@ fn subcommand_has_pane2_children<I: Introspect>(
     p2: &Entry,
     subcmd_chain: &[String],
     introspector: &mut I,
+    dialect: ShellDialect,
 ) -> bool {
     if !p2.children.is_empty() {
         return true;
@@ -1063,7 +1099,7 @@ fn subcommand_has_pane2_children<I: Introspect>(
     {
         return true;
     }
-    let p1_exe = primary_exe_for_entry(p1);
+    let p1_exe = primary_exe_for_entry(p1, dialect);
     let mut exe_chain: Vec<&str> = Vec::with_capacity(2 + subcmd_chain.len());
     exe_chain.push(p1_exe);
     exe_chain.extend(subcmd_chain.iter().map(String::as_str));
@@ -1106,6 +1142,20 @@ fn resolve_pane3_token(
     resolve_pane3_token_cow(cur_p3, pane3_filter, dialect).map(Cow::into_owned)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Pane3Context {
+    p1_identity: (String, EntryKind),
+    p2_text: String,
+    subcmd_chain: Vec<String>,
+    filter: String,
+}
+
+struct PsHelpRequest {
+    cmd_name: String,
+    help_file: Option<String>,
+    allow_subprocess: bool,
+}
+
 /// Deep interactive session state machine owning the 3-pane Miller catalogs,
 /// per-pane fuzzy filters, selection/scroll cursors, unified Command Line
 /// assembly/seeding state, and active PowerShell Parameter Set metadata.
@@ -1116,11 +1166,12 @@ pub struct MillerSession<I: Introspect = CliIntrospector> {
     /// (Pane 1 entry and subcommand depth) is unchanged.
     pane2_cache_stale: bool,
     pane3_cache_state: Option<Pane3CacheState>,
+    last_p3_context: Option<Pane3Context>,
     pane2_tokens_rev: u64,
     last_p1_identity: Option<(String, EntryKind)>,
     last_p2_text: Option<String>,
     last_inspected_identity: Option<(String, EntryKind)>,
-    ps_help_requested: HashMap<String, bool>,
+    ps_help_requested: HashMap<String, PsHelpRequest>,
     ps_help_resolved: HashMap<String, bool>,
     skip_child_filter_clear_once: bool,
     introspector: I,
@@ -1167,6 +1218,7 @@ impl<I: Introspect> MillerSession<I> {
             pane2_cache_state: None,
             pane2_cache_stale: false,
             pane3_cache_state: None,
+            last_p3_context: None,
             pane2_tokens_rev: u64::MAX,
             last_p1_identity: None,
             last_p2_text: None,
@@ -1367,11 +1419,11 @@ impl<I: Introspect> MillerSession<I> {
     pub fn poll_discovery(&mut self) -> bool {
         let poll = self.introspector.poll_updates();
         for missed_key in self.introspector.take_ps_help_misses() {
-            if let Some(allow_sub) = self.ps_help_requested.remove(&missed_key) {
+            if let Some(req) = self.ps_help_requested.remove(&missed_key) {
                 self.ps_help_resolved
                     .entry(missed_key)
-                    .and_modify(|prev| *prev |= allow_sub)
-                    .or_insert(allow_sub);
+                    .and_modify(|prev| *prev |= req.allow_subprocess)
+                    .or_insert(req.allow_subprocess);
             }
         }
         if !poll.any() {
@@ -1457,8 +1509,17 @@ impl<I: Introspect> MillerSession<I> {
             PsHelpLookup::Pending => {
                 self.ps_help_requested
                     .entry(key)
-                    .and_modify(|prev| *prev |= allow_subprocess)
-                    .or_insert(allow_subprocess);
+                    .and_modify(|req| {
+                        req.allow_subprocess |= allow_subprocess;
+                        if req.help_file.is_none() && help_file.is_some() {
+                            req.help_file = help_file.clone();
+                        }
+                    })
+                    .or_insert(PsHelpRequest {
+                        cmd_name,
+                        help_file,
+                        allow_subprocess,
+                    });
             }
         }
     }
@@ -1467,13 +1528,23 @@ impl<I: Introspect> MillerSession<I> {
         if !self.dialect.is_powershell() || self.ps_help_requested.is_empty() {
             return;
         }
-        let pending: Vec<(String, bool)> = self
+        let pending: Vec<(String, String, Option<String>, bool)> = self
             .ps_help_requested
             .iter()
-            .map(|(k, &allow_sub)| (k.clone(), allow_sub))
+            .map(|(k, req)| {
+                (
+                    k.clone(),
+                    req.cmd_name.clone(),
+                    req.help_file.clone(),
+                    req.allow_subprocess,
+                )
+            })
             .collect();
-        for (key, allow_sub) in pending {
-            match self.introspector.query_ps_help(&key, None, allow_sub) {
+        for (key, cmd_name, help_file, allow_sub) in pending {
+            match self
+                .introspector
+                .query_ps_help(&cmd_name, help_file.as_deref(), allow_sub)
+            {
                 PsHelpLookup::Found(help) => {
                     self.apply_ps_help_to_pane1(&key, &help);
                     self.ps_help_requested.remove(&key);
@@ -1492,9 +1563,20 @@ impl<I: Introspect> MillerSession<I> {
     }
 
     fn apply_catalog_update(&mut self, mut entries: Vec<Entry>) {
-        self.ps_help_requested.clear();
         self.ps_help_resolved.clear();
         sanitize_catalog_entries(&mut entries, self.dialect, &self.runtime_ctx);
+        let retained_keys: HashSet<String> = entries
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.kind,
+                    EntryKind::Cmdlet | EntryKind::Func | EntryKind::Alias
+                )
+            })
+            .map(|e| e.text.to_ascii_lowercase())
+            .collect();
+        self.ps_help_requested
+            .retain(|k, _| retained_keys.contains(k));
         let prev_p1 = self
             .selected_entry(Pane::First)
             .map(|e| (e.text.clone(), e.kind));
@@ -1518,6 +1600,7 @@ impl<I: Introspect> MillerSession<I> {
         } else {
             self.cmd.subcmd_chain.clear();
             self.cmd.subcmd_token_indices.clear();
+            self.cmd.clear_pending_seeds();
             self.skip_child_filter_clear_once = false;
         }
         // The Pane 1 selection identity drives whether Pane 2's navigation
@@ -1617,7 +1700,7 @@ impl<I: Introspect> MillerSession<I> {
             }
             UserAction::ReloadCatalog => {
                 if let Some(p1) = self.selected_entry(Pane::First) {
-                    let exe = primary_exe_for_entry(p1).to_string();
+                    let exe = primary_exe_for_entry(p1, self.dialect).to_string();
                     self.introspector.invalidate_command(&exe);
                 }
                 self.introspector.clear_ps_help_cache();
@@ -1963,6 +2046,7 @@ impl<I: Introspect> MillerSession<I> {
                             p2,
                             &self.cmd.subcmd_chain,
                             &mut self.introspector,
+                            dialect,
                         );
                     self.cmd.commit_pane2_entry(p1_opt, p2, dialect);
                     if let Some(val) = val_to_add {
@@ -2046,11 +2130,9 @@ impl<I: Introspect> MillerSession<I> {
             }
             self.dirty = true;
         } else if let Some(prefix) = self.cmd.pipeline_prefix.take() {
-            let trimmed = prefix.trim_end();
-            if trimmed.ends_with('|') && !trimmed.ends_with("||") {
-                let without_pipe = trimmed[..trimmed.len() - 1].trim_end();
-                if !without_pipe.is_empty() {
-                    self.restore_pipeline_stage(without_pipe);
+            if let Some(prev_stage) = strip_trailing_chain_operator(&prefix, self.dialect) {
+                if !prev_stage.is_empty() {
+                    self.restore_pipeline_stage(prev_stage);
                 } else {
                     self.active_pane = Pane::First;
                     self.cmd.resume_preview(Pane::Second);
@@ -2093,15 +2175,18 @@ impl<I: Introspect> MillerSession<I> {
         if trimmed.is_empty() || (trimmed.ends_with('|') && !trimmed.ends_with("||")) {
             return;
         }
+        if self.cmd.trailing_suffix.as_deref().is_some_and(|s| {
+            let ts = s.trim_start();
+            ts.starts_with('|') && !ts.starts_with("||")
+        }) {
+            return;
+        }
         self.cmd.pipeline_prefix = Some(format!("{trimmed} |"));
         self.cmd.tokens.clear();
         self.cmd.tokens_rev += 1;
         self.cmd.subcmd_chain.clear();
         self.cmd.subcmd_token_indices.clear();
-        self.cmd.pending_pane2_seed = None;
-        self.cmd.pending_pane2_reselect = None;
-        self.cmd.pending_inline_pane3_seed = None;
-        self.cmd.pending_pane3_seeds.clear();
+        self.cmd.clear_pending_seeds();
         self.cmd.suppress_pane1_preview = false;
         self.cmd.suppress_pane2_preview = false;
         self.cmd.suppress_pane3_preview = false;
@@ -2251,6 +2336,7 @@ impl<I: Introspect> MillerSession<I> {
                 self.cmd.tokens(),
                 &self.cmd.subcmd_chain,
                 &mut self.introspector,
+                self.dialect,
             );
             self.pane2_tokens_rev = self.cmd.tokens_rev;
 
@@ -2316,7 +2402,7 @@ impl<I: Introspect> MillerSession<I> {
         if let Some(tok2) = self.cmd.pending_pane2_seed.take() {
             let pane2_entries = self.panes[1].entries();
             if !pane2_entries.iter().any(Entry::is_loading) {
-                if select_best_matching(&mut self.panes[1], &tok2) {
+                if select_best_matching(&mut self.panes[1], &tok2, self.dialect) {
                     let inline_rhs = self.panes[1]
                         .selected()
                         .filter(|e| matches!(e.kind, EntryKind::Param | EntryKind::Flag))
@@ -2371,6 +2457,20 @@ impl<I: Introspect> MillerSession<I> {
             self.ensure_common_vars_cached();
             let cur_p1 = cur_p1_idx.map(|idx| &self.panes[0].entries()[idx]);
             let cur_p2 = cur_p2_idx.map(|idx| &self.panes[1].entries()[idx]);
+            let next_p3_ctx = cur_p1.zip(cur_p2).map(|(p1, p2)| Pane3Context {
+                p1_identity: (p1.text.clone(), p1.kind),
+                p2_text: p2.text.clone(),
+                subcmd_chain: self.cmd.subcmd_chain.clone(),
+                filter: self.panes[2].filter().to_string(),
+            });
+            let same_p3_context = self.active_pane == Pane::Third
+                && next_p3_ctx.is_some()
+                && self.last_p3_context == next_p3_ctx;
+            let prev_p3_text = if same_p3_context {
+                self.panes[2].selected().map(|e| e.text.clone())
+            } else {
+                None
+            };
             let cache = SessionRuntimeCache {
                 dialect: self.dialect,
                 common_vars: self.cached_common_vars.as_deref().unwrap_or(&[]),
@@ -2387,7 +2487,17 @@ impl<I: Introspect> MillerSession<I> {
                 &cache,
             );
             self.panes[2].set_entries(entries);
-            self.panes[2].reset_cursor();
+            if same_p3_context {
+                let matched = prev_p3_text.as_deref().is_some_and(|prev_txt| {
+                    self.panes[2].select_first_matching(|it| it.text == prev_txt)
+                });
+                if !matched {
+                    self.panes[2].reset_cursor();
+                }
+            } else {
+                self.panes[2].reset_cursor();
+            }
+            self.last_p3_context = next_p3_ctx;
             self.pane3_cache_state = Some(Pane3CacheState {
                 p1_entry_idx: cur_p1_idx,
                 p2_entry_idx: cur_p2_idx,
@@ -2400,8 +2510,8 @@ impl<I: Introspect> MillerSession<I> {
             let pane3_entries = self.panes[2].entries();
             if !pane3_entries.iter().any(Entry::is_loading) {
                 let colon_rhs = format!(":{inline_rhs}");
-                let _ = select_best_matching(&mut self.panes[2], &inline_rhs)
-                    || select_best_matching(&mut self.panes[2], &colon_rhs);
+                let _ = select_best_matching(&mut self.panes[2], &inline_rhs, self.dialect)
+                    || select_best_matching(&mut self.panes[2], &colon_rhs, self.dialect);
             } else {
                 self.cmd.pending_inline_pane3_seed = Some(inline_rhs);
             }
@@ -2414,7 +2524,7 @@ impl<I: Introspect> MillerSession<I> {
                     return false;
                 };
                 let has_more = !self.cmd.pending_pane3_seeds.is_empty();
-                let matched = select_best_matching(&mut self.panes[2], &tok3);
+                let matched = select_best_matching(&mut self.panes[2], &tok3, self.dialect);
                 let matched_navigable_child = matched
                     && self.panes[2].selected().is_some_and(|e| {
                         e.kind == EntryKind::Subcmd
@@ -5784,5 +5894,158 @@ confirm = "ctrl+y"
         assert_eq!(session.anchor_row(), Some(15));
         let restored_frame = session.render();
         assert!(restored_frame.starts_with("\x1b[?2026h\x1b[15;1H"));
+    }
+
+    #[test]
+    fn test_join_tokens_dialect_gating_and_dash_values_after_eq() {
+        let toks = [
+            Cow::Borrowed("cmd"),
+            Cow::Borrowed("-o"),
+            Cow::Borrowed(":$foo"),
+        ];
+        assert_eq!(
+            join_command_tokens_cow(None, &toks, ShellDialect::Posix),
+            "cmd -o :$foo"
+        );
+        assert_eq!(
+            join_command_tokens_cow(None, &toks, ShellDialect::PowerShell),
+            "cmd -o:$foo"
+        );
+        let eq_dash = [
+            Cow::Borrowed("rg"),
+            Cow::Borrowed("--pattern="),
+            Cow::Borrowed("-foo"),
+        ];
+        assert_eq!(
+            join_command_tokens_cow(None, &eq_dash, ShellDialect::Posix),
+            "rg --pattern=-foo"
+        );
+        let eq_sep = [
+            Cow::Borrowed("rg"),
+            Cow::Borrowed("--pattern="),
+            Cow::Borrowed("--"),
+        ];
+        assert_eq!(
+            join_command_tokens_cow(None, &eq_sep, ShellDialect::Posix),
+            "rg --pattern= --"
+        );
+    }
+
+    #[test]
+    fn test_backspace_restores_all_chain_operators_and_chain_pipeline_guards_pipe_suffix() {
+        assert_eq!(
+            strip_trailing_chain_operator("cargo check &&", ShellDialect::Posix),
+            Some("cargo check")
+        );
+        assert_eq!(
+            strip_trailing_chain_operator("a ||", ShellDialect::Posix),
+            Some("a")
+        );
+        assert_eq!(
+            strip_trailing_chain_operator("a |&", ShellDialect::Posix),
+            Some("a")
+        );
+        assert_eq!(
+            strip_trailing_chain_operator("a ;", ShellDialect::PowerShell),
+            Some("a")
+        );
+        assert_eq!(
+            strip_trailing_chain_operator("a |&", ShellDialect::PowerShell),
+            None
+        );
+
+        let cargo = Entry::new("cargo", "cargo", EntryKind::Cli, "Rust");
+        let check = Entry::new("check", "check", EntryKind::Subcmd, "Check");
+        let mut session = MillerSession::new(
+            vec![{
+                let mut e = cargo;
+                e.children = vec![check];
+                e
+            }],
+            FakeIntrospector::empty(),
+            "cargo check && cargo test",
+            Viewport::new(100, 16),
+            ShellDialect::Posix,
+        );
+        // Backspace past "test", "cargo", then "&&" to restore "cargo check"
+        session.apply(UserAction::Backspace);
+        session.apply(UserAction::Backspace);
+        session.apply(UserAction::Backspace);
+        assert_eq!(session.cmd.pipeline_prefix, None);
+        assert_eq!(session.cmd.tokens(), &["cargo", "check"]);
+
+        let mut pipe_suffix_sess = MillerSession::new(
+            vec![Entry::new("ps", "ps", EntryKind::Cli, "Processes")],
+            FakeIntrospector::empty(),
+            "",
+            Viewport::new(100, 16),
+            ShellDialect::Posix,
+        )
+        .with_cursor_offset(0);
+        pipe_suffix_sess.cmd.trailing_suffix = Some(" | grep foo".to_string());
+        pipe_suffix_sess.apply(UserAction::ChainPipeline);
+        assert_eq!(pipe_suffix_sess.cmd.pipeline_prefix, None);
+    }
+
+    #[test]
+    fn test_sanitize_catalog_preserves_order_and_pane3_cursor_survives_catalog_reload() {
+        let mut entries = vec![
+            Entry::new("$bad var", "$bad var", EntryKind::Var, "drop"),
+            Entry::new("alpha", "alpha", EntryKind::Cli, "first"),
+            Entry::new("beta", "beta", EntryKind::Cli, "second"),
+        ];
+        sanitize_catalog_entries(
+            &mut entries,
+            ShellDialect::Posix,
+            &RuntimeContext::default(),
+        );
+        let names: Vec<&str> = entries.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(names, vec!["alpha", "beta"]);
+
+        let make_cmd = || {
+            let mut format = Entry::new("--format", "--format", EntryKind::Param, "Format");
+            format.children = vec![
+                Entry::new("text", "text", EntryKind::Enum, "Text"),
+                Entry::new("json", "json", EntryKind::Enum, "JSON"),
+            ];
+            let mut tool = Entry::new("tool", "tool", EntryKind::Cli, "Tool");
+            tool.children = vec![format];
+            vec![tool]
+        };
+
+        let mut session = MillerSession::new(
+            make_cmd(),
+            FakeIntrospector::empty(),
+            "",
+            Viewport::new(100, 16),
+            ShellDialect::Posix,
+        );
+        session.apply(UserAction::StepRight); // Pane 2 on --format
+        session.apply(UserAction::StepRight); // Pane 3 on text
+        session.apply(UserAction::MoveDown); // Pane 3 on json
+        assert_eq!(session.view().panes[2].selected().unwrap().text, "json");
+
+        session.apply_catalog_update(make_cmd());
+        session.sync_panes();
+        assert_eq!(session.view().panes[2].selected().unwrap().text, "json");
+    }
+
+    #[test]
+    fn test_quoted_seed_matches_pane2_and_pane3_entries() {
+        let mut format = Entry::new("--format", "--format", EntryKind::Param, "Format");
+        format.children = vec![
+            Entry::new("text", "text", EntryKind::Enum, "Text"),
+            Entry::new("json", "json", EntryKind::Enum, "JSON"),
+        ];
+        let mut tool = Entry::new("tool", "tool", EntryKind::Cli, "Tool");
+        tool.children = vec![format];
+        let session = MillerSession::new(
+            vec![tool],
+            FakeIntrospector::empty(),
+            r#"tool --format="json""#,
+            Viewport::new(100, 16),
+            ShellDialect::Posix,
+        );
+        assert_eq!(session.view().panes[2].selected().unwrap().text, "json");
     }
 }
