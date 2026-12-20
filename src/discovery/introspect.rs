@@ -7,9 +7,9 @@ use super::config::{
 };
 use super::help_parser::parse_cli_help;
 use super::powershell::{
-    apply_ps_help_to_entry, collect_ps_help_roots, is_safe_ps_help_cmd_name, load_ps_maml_file_map,
-    lookup_ps_maml_help_in_dirs, parse_get_help_json, ps_metadata_path,
-    resolve_powershell_executable, sync_powershell_metadata, PsCmdHelp,
+    apply_ps_help_to_entry, collect_ps_help_roots, is_safe_ps_help_cmd_name,
+    lookup_ps_maml_help_in_dirs, lookup_ps_maml_help_in_dirs_cached, parse_get_help_json,
+    ps_metadata_path, resolve_powershell_executable, sync_powershell_metadata, PsCmdHelp,
 };
 use super::project_tasks::{merge_task_entries_front, project_task_entries_for_chain};
 use crate::model::{Entry, EntryKind, RuntimeContext};
@@ -38,11 +38,6 @@ enum BgRequest {
         generation: u64,
         probe_exe: bool,
     },
-    PsHelp {
-        cmd_key: String,
-        cmd_name: String,
-        help_file: Option<String>,
-    },
 }
 
 #[derive(Debug, Clone)]
@@ -55,11 +50,47 @@ enum BgResponse {
         timed_out: bool,
         generation: u64,
     },
-    PsHelp {
+}
+
+#[derive(Debug, Clone)]
+enum PsHelpRequest {
+    Lookup {
         cmd_key: String,
-        help: Option<PsCmdHelp>,
-        extra_entries: Vec<(String, PsCmdHelp)>,
+        cmd_name: String,
+        help_file: Option<String>,
+        allow_subprocess: bool,
+        skip_maml: bool,
+        generation: u64,
     },
+    ClearParsedCache,
+}
+
+#[derive(Debug, Clone)]
+struct PsHelpResponse {
+    cmd_key: String,
+    help: Option<PsCmdHelp>,
+    extra_entries: Vec<(String, PsCmdHelp)>,
+    tried_subprocess: bool,
+    allow_subprocess: bool,
+    generation: u64,
+}
+
+#[derive(Debug, Clone)]
+enum PsHelpCacheEntry {
+    Found(PsCmdHelp),
+    MamlMiss,
+    NotFound,
+}
+
+/// Result of querying lazy PowerShell help documentation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PsHelpLookup {
+    /// Documentation is cached and ready to apply.
+    Found(PsCmdHelp),
+    /// Lookup completed at the requested tier with no documentation found.
+    NotFound,
+    /// Background lookup is queued or in flight.
+    Pending,
 }
 
 /// Asynchronous updates surfaced by [`Introspect::poll_updates`].
@@ -69,7 +100,7 @@ pub struct PollResult {
     pub introspected: bool,
     /// `Some(entries)` when a background catalog metadata refresh (e.g. first-run PowerShell sync) finished.
     pub catalog_reloaded: Option<Vec<Entry>>,
-    /// `true` when one or more lazy PowerShell MAML/help lookups completed.
+    /// `true` when one or more lazy PowerShell MAML/help lookups returned new documentation.
     pub ps_help_updated: bool,
 }
 
@@ -87,11 +118,23 @@ pub trait Introspect {
     fn flush(&mut self) -> bool;
     fn invalidate_command(&mut self, _exe: &str) {}
     /// Lazily queries PowerShell help documentation for `cmd` (with optional MAML `help_file`).
-    /// Returns `Some(help)` when already cached; otherwise requests background resolution
-    /// surfaced via [`Introspect::poll_updates`] (`ps_help_updated`).
-    fn query_ps_help(&mut self, _cmd: &str, _help_file: Option<&str>) -> Option<PsCmdHelp> {
-        None
+    /// When `allow_subprocess` is `false`, only fast local MAML files are checked; when `true`,
+    /// a PowerShell `Get-Help` subprocess fallback may be used on a dedicated worker thread.
+    fn query_ps_help(
+        &mut self,
+        _cmd: &str,
+        _help_file: Option<&str>,
+        _allow_subprocess: bool,
+    ) -> PsHelpLookup {
+        PsHelpLookup::NotFound
     }
+    /// Drains lowercase command keys whose background PowerShell help lookup resolved to a miss
+    /// without triggering a UI redraw.
+    fn take_ps_help_misses(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Clears cached PowerShell help entries (including negative hits) so subsequent lookups retry.
+    fn clear_ps_help_cache(&mut self) {}
 }
 
 const CLI_CACHE_SCHEMA_VERSION: u32 = 3;
@@ -636,11 +679,13 @@ fn run_command_with_timeout(exe_path: &Path, args: &[&str], timeout_ms: u64) -> 
         }
     }
 
-    let out_bytes = out_handle.join().unwrap_or_default();
-    let err_bytes = err_handle.join().unwrap_or_default();
     if timed_out {
+        // Do not join reader threads on timeout: a surviving grandchild process may still
+        // hold inherited stdout/stderr pipe handles open, which would wedge this worker.
         return CommandRunOutcome::TimedOut;
     }
+    let out_bytes = out_handle.join().unwrap_or_default();
+    let err_bytes = err_handle.join().unwrap_or_default();
     let mut combined = String::from_utf8_lossy(&out_bytes).into_owned();
     if !err_bytes.is_empty() {
         if !combined.is_empty() {
@@ -702,10 +747,10 @@ fn run_man_with_timeout(man_path: &Path, args: &[&str], timeout_ms: u64) -> Comm
         }
     }
 
-    let out_bytes = out_handle.join().unwrap_or_default();
     if timed_out {
         return CommandRunOutcome::TimedOut;
     }
+    let out_bytes = out_handle.join().unwrap_or_default();
     CommandRunOutcome::Output(String::from_utf8_lossy(&out_bytes).into_owned())
 }
 
@@ -724,6 +769,7 @@ fn default_ps_help_runner(timeout: Duration) -> Arc<PsHelpRunner> {
         let ps_exe = resolve_powershell_executable()?;
         let script = format!(
             "$ErrorActionPreference='SilentlyContinue';\
+             try{{[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false)}}catch{{}};\
              $h=Get-Help -Name '{cmd_name}' -ErrorAction SilentlyContinue;\
              if($h -is [array]){{$h=$h|Select-Object -First 1}};\
              if($h -and $h.Name){{\
@@ -1267,8 +1313,11 @@ pub struct CliIntrospector {
     verified_roots: HashMap<String, Option<ProbedExe>>,
     pending_keys: HashSet<String>,
     invalidated_gen: HashMap<String, u64>,
-    ps_help_cache: HashMap<String, Option<PsCmdHelp>>,
-    ps_help_pending: HashSet<String>,
+    ps_help_cache: HashMap<String, PsHelpCacheEntry>,
+    ps_help_pending: HashMap<String, bool>,
+    ps_help_misses: Vec<String>,
+    ps_help_generation: u64,
+    has_ps_help_runner: bool,
     dirty: bool,
     dialect: ShellDialect,
     carapace_enabled: bool,
@@ -1279,6 +1328,8 @@ pub struct CliIntrospector {
     exe_probe: Arc<ExeProbe>,
     req_tx: Option<Sender<BgRequest>>,
     res_rx: Option<Receiver<BgResponse>>,
+    ps_req_tx: Option<Sender<PsHelpRequest>>,
+    ps_res_rx: Option<Receiver<PsHelpResponse>>,
     catalog_rx: Option<Receiver<Vec<Entry>>>,
 }
 
@@ -1629,10 +1680,21 @@ impl CliIntrospector {
                 man_enabled,
                 worker_runner,
                 worker_probe,
-                ps_help_roots,
-                ps_help_runner,
             );
             (Some(req_tx), Some(res_rx))
+        } else {
+            (None, None)
+        };
+
+        let has_ps_help_runner = ps_help_runner.is_some();
+        let (ps_req_tx, ps_res_rx) = if spawn_worker
+            && dialect.is_powershell()
+            && (!ps_help_roots.is_empty() || has_ps_help_runner)
+        {
+            let (ps_tx, ps_rx) = mpsc::channel::<PsHelpRequest>();
+            let (ps_res_tx, ps_res_rx) = mpsc::channel::<PsHelpResponse>();
+            spawn_ps_help_worker(ps_rx, ps_res_tx, ps_help_roots, ps_help_runner);
+            (Some(ps_tx), Some(ps_res_rx))
         } else {
             (None, None)
         };
@@ -1644,7 +1706,10 @@ impl CliIntrospector {
             pending_keys: HashSet::new(),
             invalidated_gen: HashMap::new(),
             ps_help_cache: HashMap::new(),
-            ps_help_pending: HashSet::new(),
+            ps_help_pending: HashMap::new(),
+            ps_help_misses: Vec::new(),
+            ps_help_generation: 0,
+            has_ps_help_runner,
             dirty: false,
             dialect,
             carapace_enabled,
@@ -1655,6 +1720,8 @@ impl CliIntrospector {
             exe_probe,
             req_tx,
             res_rx,
+            ps_req_tx,
+            ps_res_rx,
             catalog_rx,
         }
     }
@@ -1822,29 +1889,74 @@ impl CliIntrospector {
     }
 
     /// Lazily queries PowerShell MAML/`Get-Help` documentation for `cmd`, queuing a background
-    /// lookup on cache miss.
-    pub fn query_ps_help(&mut self, cmd: &str, help_file: Option<&str>) -> Option<PsCmdHelp> {
+    /// lookup on a dedicated PS-help worker on cache miss.
+    pub fn query_ps_help(
+        &mut self,
+        cmd: &str,
+        help_file: Option<&str>,
+        allow_subprocess: bool,
+    ) -> PsHelpLookup {
         if !self.dialect.is_powershell() {
-            return None;
+            return PsHelpLookup::NotFound;
         }
         let clean = cmd.trim();
         if !is_safe_ps_help_cmd_name(clean) {
-            return None;
+            return PsHelpLookup::NotFound;
         }
         let cmd_key = clean.to_ascii_lowercase();
-        if let Some(cached) = self.ps_help_cache.get(&cmd_key) {
-            return cached.clone();
-        }
-        if let Some(ref tx) = self.req_tx {
-            if self.ps_help_pending.insert(cmd_key.clone()) {
-                let _ = tx.send(BgRequest::PsHelp {
-                    cmd_key,
-                    cmd_name: clean.to_string(),
-                    help_file: help_file.map(str::to_string),
-                });
+        let skip_maml = match self.ps_help_cache.get(&cmd_key) {
+            Some(PsHelpCacheEntry::Found(help)) => return PsHelpLookup::Found(help.clone()),
+            Some(PsHelpCacheEntry::NotFound) => return PsHelpLookup::NotFound,
+            Some(PsHelpCacheEntry::MamlMiss) => {
+                if !allow_subprocess {
+                    return PsHelpLookup::NotFound;
+                }
+                if !self.has_ps_help_runner {
+                    self.ps_help_cache
+                        .insert(cmd_key, PsHelpCacheEntry::NotFound);
+                    return PsHelpLookup::NotFound;
+                }
+                true
+            }
+            None => false,
+        };
+
+        let Some(ref tx) = self.ps_req_tx else {
+            return PsHelpLookup::NotFound;
+        };
+
+        if let Some(&in_flight_sub) = self.ps_help_pending.get(&cmd_key) {
+            if !allow_subprocess || in_flight_sub {
+                return PsHelpLookup::Pending;
             }
         }
-        None
+        self.ps_help_pending
+            .insert(cmd_key.clone(), allow_subprocess);
+        let _ = tx.send(PsHelpRequest::Lookup {
+            cmd_key,
+            cmd_name: clean.to_string(),
+            help_file: help_file.map(str::to_string),
+            allow_subprocess,
+            skip_maml,
+            generation: self.ps_help_generation,
+        });
+        PsHelpLookup::Pending
+    }
+
+    /// Drains command keys whose lazy PowerShell help lookup resolved to a miss.
+    pub fn take_ps_help_misses(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.ps_help_misses)
+    }
+
+    /// Invalidates all cached PowerShell help entries and resets the worker's parsed MAML cache.
+    pub fn clear_ps_help_cache(&mut self) {
+        self.ps_help_generation = self.ps_help_generation.wrapping_add(1);
+        self.ps_help_cache.clear();
+        self.ps_help_pending.clear();
+        self.ps_help_misses.clear();
+        if let Some(ref tx) = self.ps_req_tx {
+            let _ = tx.send(PsHelpRequest::ClearParsedCache);
+        }
     }
 
     /// Drains completed background introspection responses and catalog refreshes.
@@ -1878,8 +1990,7 @@ impl CliIntrospector {
             };
             match rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(resp) => {
-                    let (intro, _) = self.record(resp);
-                    if intro {
+                    if self.record(resp) {
                         updated = true;
                     }
                 }
@@ -1893,13 +2004,12 @@ impl CliIntrospector {
     fn poll_blocking_ps_help(&mut self) -> bool {
         let (_, mut updated) = self.drain_ready();
         while !self.ps_help_pending.is_empty() {
-            let Some(ref rx) = self.res_rx else {
+            let Some(ref rx) = self.ps_res_rx else {
                 break;
             };
             match rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(resp) => {
-                    let (_, ps_up) = self.record(resp);
-                    if ps_up {
+                    if self.record_ps_help(resp) {
                         updated = true;
                     }
                 }
@@ -1917,31 +2027,67 @@ impl CliIntrospector {
             }
         }
         let mut introspected = false;
-        let mut ps_help_updated = false;
         for resp in drained {
-            let (intro, ps_up) = self.record(resp);
-            introspected |= intro;
-            ps_help_updated |= ps_up;
+            introspected |= self.record(resp);
+        }
+
+        let mut ps_drained = Vec::new();
+        if let Some(ref rx) = self.ps_res_rx {
+            while let Ok(resp) = rx.try_recv() {
+                ps_drained.push(resp);
+            }
+        }
+        let mut ps_help_updated = false;
+        for resp in ps_drained {
+            ps_help_updated |= self.record_ps_help(resp);
         }
         (introspected, ps_help_updated)
     }
 
-    fn record(&mut self, resp: BgResponse) -> (bool, bool) {
-        match resp {
-            BgResponse::PsHelp {
-                cmd_key,
-                help,
-                extra_entries,
-            } => {
-                self.ps_help_pending.remove(&cmd_key);
-                let mut updated = help.is_some();
-                for (k, v) in extra_entries {
-                    self.ps_help_cache.entry(k).or_insert(Some(v));
-                }
-                self.ps_help_cache.insert(cmd_key, help);
-                updated |= !self.ps_help_cache.is_empty();
-                (false, updated)
+    fn record_ps_help(&mut self, resp: PsHelpResponse) -> bool {
+        if resp.generation < self.ps_help_generation {
+            return false;
+        }
+        let should_clear_pending = self
+            .ps_help_pending
+            .get(&resp.cmd_key)
+            .is_some_and(|&pending_sub| !pending_sub || resp.allow_subprocess);
+        if should_clear_pending {
+            self.ps_help_pending.remove(&resp.cmd_key);
+        }
+
+        for (k, v) in resp.extra_entries {
+            if !matches!(self.ps_help_cache.get(&k), Some(PsHelpCacheEntry::Found(_))) {
+                self.ps_help_cache.insert(k, PsHelpCacheEntry::Found(v));
             }
+        }
+
+        match resp.help {
+            Some(help) => {
+                self.ps_help_cache
+                    .insert(resp.cmd_key, PsHelpCacheEntry::Found(help));
+                true
+            }
+            None => {
+                let entry = if resp.tried_subprocess || !self.has_ps_help_runner {
+                    PsHelpCacheEntry::NotFound
+                } else {
+                    PsHelpCacheEntry::MamlMiss
+                };
+                if !matches!(
+                    self.ps_help_cache.get(&resp.cmd_key),
+                    Some(PsHelpCacheEntry::Found(_))
+                ) {
+                    self.ps_help_cache.insert(resp.cmd_key.clone(), entry);
+                }
+                self.ps_help_misses.push(resp.cmd_key);
+                false
+            }
+        }
+    }
+
+    fn record(&mut self, resp: BgResponse) -> bool {
+        match resp {
             BgResponse::Chain {
                 cache_key,
                 entries,
@@ -1951,14 +2097,14 @@ impl CliIntrospector {
                 generation,
             } => {
                 if generation < self.current_generation(&cache_key) {
-                    return (false, false);
+                    return false;
                 }
                 self.pending_keys.remove(&cache_key);
                 if timed_out {
                     // Keep transient timeout fallback in-session so the UI leaves Loading state without
                     // re-spawning in a loop, while never dirtying or writing the persistent disk cache.
                     self.transient_timeouts.insert(cache_key, entries);
-                    return (true, false);
+                    return true;
                 }
                 self.transient_timeouts.remove(&cache_key);
                 let root = Self::root_exe(&cache_key).to_string();
@@ -1982,7 +2128,7 @@ impl CliIntrospector {
                     },
                 );
                 self.dirty = true;
-                (true, false)
+                true
             }
         }
     }
@@ -2163,8 +2309,21 @@ impl Introspect for CliIntrospector {
         CliIntrospector::invalidate_command(self, exe)
     }
 
-    fn query_ps_help(&mut self, cmd: &str, help_file: Option<&str>) -> Option<PsCmdHelp> {
-        CliIntrospector::query_ps_help(self, cmd, help_file)
+    fn query_ps_help(
+        &mut self,
+        cmd: &str,
+        help_file: Option<&str>,
+        allow_subprocess: bool,
+    ) -> PsHelpLookup {
+        CliIntrospector::query_ps_help(self, cmd, help_file, allow_subprocess)
+    }
+
+    fn take_ps_help_misses(&mut self) -> Vec<String> {
+        CliIntrospector::take_ps_help_misses(self)
+    }
+
+    fn clear_ps_help_cache(&mut self) {
+        CliIntrospector::clear_ps_help_cache(self)
     }
 }
 
@@ -2193,8 +2352,6 @@ fn spawn_background_worker(
     man_enabled: bool,
     runner: Arc<CommandRunner>,
     exe_probe: Arc<ExeProbe>,
-    ps_help_roots: Arc<[PathBuf]>,
-    ps_help_runner: Option<Arc<PsHelpRunner>>,
 ) {
     thread::spawn(move || {
         let mut stack: Vec<BgRequest> = Vec::new();
@@ -2242,39 +2399,87 @@ fn spawn_background_worker(
                             generation,
                         }
                     }
-                    BgRequest::PsHelp {
+                };
+                if tx.send(resp).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+}
+
+fn spawn_ps_help_worker(
+    rx: Receiver<PsHelpRequest>,
+    tx: Sender<PsHelpResponse>,
+    ps_help_roots: Arc<[PathBuf]>,
+    ps_help_runner: Option<Arc<PsHelpRunner>>,
+) {
+    thread::spawn(move || {
+        let mut stack: Vec<PsHelpRequest> = Vec::new();
+        let mut parsed_maml_files: HashSet<PathBuf> = HashSet::new();
+        let mut fallback_scan_exhausted = false;
+        loop {
+            if stack.is_empty() {
+                match rx.recv() {
+                    Ok(req) => stack.push(req),
+                    Err(_) => break,
+                }
+            }
+            while let Ok(newer) = rx.try_recv() {
+                if matches!(newer, PsHelpRequest::ClearParsedCache) {
+                    stack.clear();
+                    parsed_maml_files.clear();
+                    fallback_scan_exhausted = false;
+                } else {
+                    stack.push(newer);
+                }
+            }
+            if let Some(req) = stack.pop() {
+                match req {
+                    PsHelpRequest::ClearParsedCache => {
+                        parsed_maml_files.clear();
+                        fallback_scan_exhausted = false;
+                    }
+                    PsHelpRequest::Lookup {
                         cmd_key,
                         cmd_name,
                         help_file,
+                        allow_subprocess,
+                        skip_maml,
+                        generation,
                     } => {
-                        let mut extra_entries = Vec::new();
-                        let mut help = lookup_ps_maml_help_in_dirs(
-                            &cmd_name,
-                            help_file.as_deref(),
-                            &ps_help_roots,
-                        )
-                        .map(|(h, xml_path)| {
-                            if let Some(file_map) = load_ps_maml_file_map(&xml_path) {
-                                extra_entries.extend(file_map);
-                            }
-                            h
-                        });
-                        if help.is_none() && dialect.is_powershell() {
+                        let (mut help, extra_entries) = if skip_maml {
+                            (None, Vec::new())
+                        } else {
+                            lookup_ps_maml_help_in_dirs_cached(
+                                &cmd_name,
+                                help_file.as_deref(),
+                                &ps_help_roots,
+                                &mut parsed_maml_files,
+                                &mut fallback_scan_exhausted,
+                            )
+                        };
+                        let mut tried_subprocess = false;
+                        if help.is_none() && allow_subprocess {
                             if let Some(ref ps_runner) = ps_help_runner {
+                                tried_subprocess = true;
                                 if let Some(json_str) = ps_runner(&cmd_name) {
                                     help = parse_get_help_json(&json_str);
                                 }
                             }
                         }
-                        BgResponse::PsHelp {
+                        let resp = PsHelpResponse {
                             cmd_key,
                             help,
                             extra_entries,
+                            tried_subprocess,
+                            allow_subprocess,
+                            generation,
+                        };
+                        if tx.send(resp).is_err() {
+                            break;
                         }
                     }
-                };
-                if tx.send(resp).is_err() {
-                    break;
                 }
             }
         }
@@ -4597,14 +4802,17 @@ Options:
 
         let mut introspector =
             CliIntrospector::with_ps_help_roots(ShellDialect::PowerShell, vec![root.clone()], None);
-        // First query queues background MAML lookup and returns None immediately
-        assert!(introspector
-            .query_ps_help("Get-Widget", Some("Mod.dll-Help.xml"))
-            .is_none());
+        // First query queues background MAML lookup and returns Pending immediately
+        assert_eq!(
+            introspector.query_ps_help("Get-Widget", Some("Mod.dll-Help.xml"), false),
+            PsHelpLookup::Pending
+        );
         assert!(introspector.poll_blocking_ps_help());
-        let cached = introspector
-            .query_ps_help("Get-Widget", Some("Mod.dll-Help.xml"))
-            .expect("cached MAML help available after poll");
+        let cached = match introspector.query_ps_help("Get-Widget", Some("Mod.dll-Help.xml"), false)
+        {
+            PsHelpLookup::Found(help) => help,
+            other => panic!("expected cached MAML help, got {other:?}"),
+        };
         assert_eq!(cached.synopsis, "Retrieves widgets lazily.");
         assert_eq!(
             cached.params.get("name").map(String::as_str),
@@ -4633,5 +4841,101 @@ Options:
         assert_eq!(report.entries[0].desc, "[String] Widget filter name.");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_ps_help_negative_lookup_subprocess_gating_and_cache_invalidation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let runner_calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&runner_calls);
+        let runner: Arc<PsHelpRunner> = Arc::new(move |cmd_name: &str| {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            if cmd_name.eq_ignore_ascii_case("Get-Dynamic") {
+                Some(
+                    r#"{"synopsis":"Dynamic synopsis.","description":"Dynamic details.","params":[]}"#
+                        .to_string(),
+                )
+            } else {
+                None
+            }
+        });
+
+        let mut introspector =
+            CliIntrospector::with_ps_help_roots(ShellDialect::PowerShell, Vec::new(), Some(runner));
+
+        // 1. MAML-only lookup (`allow_subprocess = false`) must NOT invoke ps_help_runner
+        //    and must NOT set `ps_help_updated = true` on a miss.
+        assert_eq!(
+            introspector.query_ps_help("Get-Dynamic", None, false),
+            PsHelpLookup::Pending
+        );
+        assert!(
+            !introspector.poll_blocking_ps_help(),
+            "negative MAML lookup must not report ps_help_updated=true"
+        );
+        assert_eq!(runner_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            introspector.take_ps_help_misses(),
+            vec!["get-dynamic".to_string()]
+        );
+        assert_eq!(
+            introspector.query_ps_help("Get-Dynamic", None, false),
+            PsHelpLookup::NotFound
+        );
+
+        // 2. Expanding inspector (`allow_subprocess = true`) upgrades MamlMiss to subprocess lookup.
+        assert_eq!(
+            introspector.query_ps_help("Get-Dynamic", None, true),
+            PsHelpLookup::Pending
+        );
+        assert!(introspector.poll_blocking_ps_help());
+        assert_eq!(runner_calls.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            introspector.query_ps_help("Get-Dynamic", None, true),
+            PsHelpLookup::Found(ref h) if h.synopsis == "Dynamic synopsis."
+        ));
+
+        // 3. Subsequent negative lookup after a positive cache hit must STILL return ps_help_updated=false.
+        assert_eq!(
+            introspector.query_ps_help("Get-Unknown", None, true),
+            PsHelpLookup::Pending
+        );
+        assert!(
+            !introspector.poll_blocking_ps_help(),
+            "negative lookup must stay false even when ps_help_cache is non-empty"
+        );
+        assert_eq!(runner_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            introspector.take_ps_help_misses(),
+            vec!["get-unknown".to_string()]
+        );
+        assert_eq!(
+            introspector.query_ps_help("Get-Unknown", None, true),
+            PsHelpLookup::NotFound
+        );
+
+        // 4. clear_ps_help_cache invalidates cached negative and positive entries so Ctrl+R retries.
+        introspector.clear_ps_help_cache();
+        assert_eq!(
+            introspector.query_ps_help("Get-Unknown", None, true),
+            PsHelpLookup::Pending
+        );
+        assert!(!introspector.poll_blocking_ps_help());
+        assert_eq!(runner_calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_run_command_with_timeout_does_not_hang_on_grandchild_holding_pipes() {
+        let start = Instant::now();
+        let outcome =
+            run_command_with_timeout(Path::new("/bin/sh"), &["-c", "(sleep 2) & sleep 2"], 50);
+        assert_eq!(outcome, CommandRunOutcome::TimedOut);
+        assert!(
+            start.elapsed() < Duration::from_millis(800),
+            "timeout hung waiting for grandchild pipe: {:?}",
+            start.elapsed()
+        );
     }
 }

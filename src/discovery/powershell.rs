@@ -19,10 +19,14 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 pub(super) const MAX_PS_METADATA_BYTES: u64 = 32 * 1024 * 1024;
+const PS_METADATA_SYNC_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_MAML_HELP_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_MAML_SCAN_FILES: usize = 256;
+const MAX_MAML_SCAN_ENTRIES: usize = 4_096;
 const MAX_MAML_SCAN_DEPTH: usize = 6;
 const MAX_MAML_DESC_CHARS: usize = 4_096;
 
@@ -307,6 +311,7 @@ pub(super) fn resolve_powershell_executable() -> Option<PathBuf> {
 
 const PS_METADATA_SCRIPT: &str = r#"
 $ErrorActionPreference = 'SilentlyContinue'
+try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch {}
 $commonSet = [System.Collections.Generic.HashSet[string]]::new(
     [string[]]@('Verbose','Debug','ErrorAction','WarningAction','InformationAction','ProgressAction','ErrorVariable','WarningVariable','InformationVariable','OutVariable','OutBuffer','PipelineVariable','WhatIf','Confirm'),
     [System.StringComparer]::OrdinalIgnoreCase
@@ -476,6 +481,85 @@ where
     Ok(count)
 }
 
+fn run_ps_sync_command_with_timeout(
+    exe_path: &Path,
+    args: &[&str],
+    out_file: Option<&Path>,
+    timeout: Duration,
+) -> anyhow::Result<Vec<u8>> {
+    let mut cmd = Command::new(exe_path);
+    cmd.args(args).stdin(Stdio::null()).stderr(Stdio::null());
+    if let Some(out_path) = out_file {
+        cmd.env("ZPANE_PS_META_OUT", out_path).stdout(Stdio::null());
+    } else {
+        cmd.env_remove("ZPANE_PS_META_OUT").stdout(Stdio::piped());
+    }
+    let mut child = hide_window(&mut cmd).spawn()?;
+    let out_handle = if out_file.is_none() {
+        child.stdout.take().map(|stdout| {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let res = stdout
+                    .take(MAX_PS_METADATA_BYTES.saturating_add(1))
+                    .read_to_end(&mut buf);
+                res.map(|_| buf)
+            })
+        })
+    } else {
+        None
+    };
+
+    let start = Instant::now();
+    let mut poll_ms = 1u64;
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None => {
+                let elapsed = start.elapsed();
+                if elapsed >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    // Do not join stdout reader thread on timeout: a surviving grandchild may
+                    // still hold the inherited pipe open.
+                    anyhow::bail!(
+                        "PowerShell metadata export timed out after {}ms",
+                        timeout.as_millis()
+                    );
+                }
+                let remaining = timeout - elapsed;
+                thread::sleep(Duration::from_millis(poll_ms).min(remaining));
+                poll_ms = (poll_ms * 2).min(25);
+            }
+        }
+    };
+
+    let stdout_buf = if let Some(handle) = out_handle {
+        match handle.join() {
+            Ok(Ok(buf)) => buf,
+            Ok(Err(err)) => return Err(err.into()),
+            Err(_) => {
+                return Err(std::io::Error::other(
+                    "PowerShell metadata stdout reader thread panicked",
+                )
+                .into())
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    if (stdout_buf.len() as u64) > MAX_PS_METADATA_BYTES {
+        anyhow::bail!("pwsh metadata export exceeded {MAX_PS_METADATA_BYTES} byte limit");
+    }
+    if !status.success() {
+        return Err(std::io::Error::other(format!(
+            "PowerShell metadata export failed with status {status}"
+        ))
+        .into());
+    }
+    Ok(stdout_buf)
+}
+
 /// Synchronizes PowerShell Cmdlets, Functions, Aliases, and Parameter Metadata to disk
 /// using an explicit `sync_profile` flag (bypassing `-NoProfile` via a secure temp file when `true`).
 pub fn sync_powershell_metadata_with_config(sync_profile: bool) -> anyhow::Result<usize> {
@@ -488,33 +572,7 @@ pub fn sync_powershell_metadata_with_config(sync_profile: bool) -> anyhow::Resul
         &dir,
         find_executable_in_path,
         |exe_path, args, out_file| {
-            let mut cmd = Command::new(exe_path);
-            cmd.args(args).stdin(Stdio::null()).stderr(Stdio::null());
-            if let Some(out_path) = out_file {
-                cmd.env("ZPANE_PS_META_OUT", out_path).stdout(Stdio::null());
-            } else {
-                cmd.env_remove("ZPANE_PS_META_OUT").stdout(Stdio::piped());
-            }
-            let mut child = hide_window(&mut cmd).spawn()?;
-            let mut stdout_buf = Vec::new();
-            if out_file.is_none() {
-                if let Some(stdout) = child.stdout.take() {
-                    stdout
-                        .take(MAX_PS_METADATA_BYTES.saturating_add(1))
-                        .read_to_end(&mut stdout_buf)?;
-                }
-            }
-            let status = child.wait()?;
-            if (stdout_buf.len() as u64) > MAX_PS_METADATA_BYTES {
-                anyhow::bail!("pwsh metadata export exceeded {MAX_PS_METADATA_BYTES} byte limit");
-            }
-            if !status.success() {
-                return Err(std::io::Error::other(format!(
-                    "PowerShell metadata export failed with status {status}"
-                ))
-                .into());
-            }
-            Ok(stdout_buf)
+            run_ps_sync_command_with_timeout(exe_path, args, out_file, PS_METADATA_SYNC_TIMEOUT)
         },
     )
 }
@@ -554,15 +612,17 @@ fn find_ascii_ignore_case(haystack: &str, needle_lower: &str, start: usize) -> O
     None
 }
 
-fn find_tag_open(haystack: &str, tag_lower: &str, start: usize) -> Option<(usize, usize)> {
+fn find_tag_open(haystack: &str, tag_lower: &str, start: usize) -> Option<(usize, usize, bool)> {
     let pattern = format!("<{tag_lower}");
     let mut pos = start;
     while let Some(idx) = find_ascii_ignore_case(haystack, &pattern, pos) {
         let after = idx + pattern.len();
         let next_b = haystack.as_bytes().get(after).copied();
-        if next_b.is_some_and(|b| b == b'>' || b.is_ascii_whitespace()) {
+        if next_b.is_some_and(|b| b == b'>' || b == b'/' || b.is_ascii_whitespace()) {
             let gt_rel = haystack[after..].find('>')?;
-            return Some((idx, after + gt_rel + 1));
+            let gt_abs = after + gt_rel;
+            let is_self_closing = haystack[after..gt_abs].trim_end().ends_with('/');
+            return Some((idx, gt_abs + 1, is_self_closing));
         }
         pos = after;
     }
@@ -574,7 +634,10 @@ fn next_tag_block<'a>(
     tag_lower: &str,
     start: usize,
 ) -> Option<(usize, &'a str, usize)> {
-    let (open_start, body_start) = find_tag_open(haystack, tag_lower, start)?;
+    let (open_start, body_start, is_self_closing) = find_tag_open(haystack, tag_lower, start)?;
+    if is_self_closing {
+        return Some((open_start, "", body_start));
+    }
     let close_pat = format!("</{tag_lower}>");
     let close_idx = find_ascii_ignore_case(haystack, &close_pat, body_start)?;
     let body = &haystack[body_start..close_idx];
@@ -860,11 +923,14 @@ fn collect_maml_files_bounded(
     dir: &Path,
     depth: usize,
     target_filename_lower: Option<&str>,
-    visited_files: &mut usize,
+    visited_entries: &mut usize,
     seen_dirs: &mut HashSet<PathBuf>,
     out: &mut Vec<PathBuf>,
 ) {
-    if depth > MAX_MAML_SCAN_DEPTH || *visited_files >= MAX_MAML_SCAN_FILES {
+    if depth > MAX_MAML_SCAN_DEPTH
+        || *visited_entries >= MAX_MAML_SCAN_ENTRIES
+        || out.len() >= MAX_MAML_SCAN_FILES
+    {
         return;
     }
     let Ok(canon) = fs::canonicalize(dir) else {
@@ -878,9 +944,10 @@ fn collect_maml_files_bounded(
     };
     let mut subdirs = Vec::new();
     for entry in entries.flatten() {
-        if *visited_files >= MAX_MAML_SCAN_FILES {
+        if *visited_entries >= MAX_MAML_SCAN_ENTRIES || out.len() >= MAX_MAML_SCAN_FILES {
             break;
         }
+        *visited_entries += 1;
         let path = entry.path();
         let Ok(sym_meta) = fs::symlink_metadata(&path) else {
             continue;
@@ -900,7 +967,6 @@ fn collect_maml_files_bounded(
                 None => lower.ends_with("-help.xml"),
             };
             if matches {
-                *visited_files += 1;
                 out.push(path);
                 if target_filename_lower.is_some() {
                     return;
@@ -909,14 +975,14 @@ fn collect_maml_files_bounded(
         }
     }
     for sub in subdirs {
-        if *visited_files >= MAX_MAML_SCAN_FILES {
+        if *visited_entries >= MAX_MAML_SCAN_ENTRIES || out.len() >= MAX_MAML_SCAN_FILES {
             break;
         }
         collect_maml_files_bounded(
             &sub,
             depth + 1,
             target_filename_lower,
-            visited_files,
+            visited_entries,
             seen_dirs,
             out,
         );
@@ -929,6 +995,90 @@ fn collect_maml_files_bounded(
 pub(crate) fn load_ps_maml_file_map(path: &Path) -> Option<HashMap<String, PsCmdHelp>> {
     let xml = read_bounded_string_lossy(path, MAX_MAML_HELP_BYTES)?;
     Some(parse_maml_help_xml(&xml))
+}
+
+/// Lazily locates and parses MAML `*-Help.xml` documentation for `cmd_name` across `roots`,
+/// recording already-parsed MAML file paths in `parsed_files` and setting `fallback_done` once
+/// the bounded fallback scan completes so subsequent misses do not re-parse XML from disk.
+pub(crate) fn lookup_ps_maml_help_in_dirs_cached(
+    cmd_name: &str,
+    help_file: Option<&str>,
+    roots: &[PathBuf],
+    parsed_files: &mut HashSet<PathBuf>,
+    fallback_done: &mut bool,
+) -> (Option<PsCmdHelp>, Vec<(String, PsCmdHelp)>) {
+    let key = cmd_name.trim().to_ascii_lowercase();
+    if key.is_empty() || roots.is_empty() {
+        return (None, Vec::new());
+    }
+
+    let safe_hf_lower = help_file
+        .map(str::trim)
+        .filter(|hf| is_safe_help_filename(hf))
+        .map(str::to_ascii_lowercase);
+
+    let mut extra_entries = Vec::new();
+    let mut visited_entries = 0usize;
+    let mut seen_dirs = HashSet::new();
+
+    if let Some(ref hf_lower) = safe_hf_lower {
+        let mut targeted = Vec::new();
+        for root in roots {
+            collect_maml_files_bounded(
+                root,
+                0,
+                Some(hf_lower.as_str()),
+                &mut visited_entries,
+                &mut seen_dirs,
+                &mut targeted,
+            );
+            if let Some(path) = targeted.pop() {
+                let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                if parsed_files.insert(canon) {
+                    if let Some(mut map) = load_ps_maml_file_map(&path) {
+                        let help = map.remove(&key);
+                        extra_entries.extend(map);
+                        if help.is_some() {
+                            return (help, extra_entries);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if *fallback_done {
+        return (None, extra_entries);
+    }
+
+    visited_entries = 0;
+    seen_dirs.clear();
+    let mut candidates = Vec::new();
+    for root in roots {
+        collect_maml_files_bounded(
+            root,
+            0,
+            None,
+            &mut visited_entries,
+            &mut seen_dirs,
+            &mut candidates,
+        );
+    }
+    for path in candidates {
+        let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if !parsed_files.insert(canon) {
+            continue;
+        }
+        if let Some(mut map) = load_ps_maml_file_map(&path) {
+            let help = map.remove(&key);
+            extra_entries.extend(map);
+            if help.is_some() {
+                return (help, extra_entries);
+            }
+        }
+    }
+    *fallback_done = true;
+    (None, extra_entries)
 }
 
 /// Lazily locates and parses MAML `*-Help.xml` documentation for `cmd_name` across `roots`.
@@ -947,7 +1097,7 @@ pub(crate) fn lookup_ps_maml_help_in_dirs(
         .filter(|hf| is_safe_help_filename(hf))
         .map(str::to_ascii_lowercase);
 
-    let mut visited_files = 0usize;
+    let mut visited_entries = 0usize;
     let mut seen_dirs = HashSet::new();
 
     if let Some(ref hf_lower) = safe_hf_lower {
@@ -957,7 +1107,7 @@ pub(crate) fn lookup_ps_maml_help_in_dirs(
                 root,
                 0,
                 Some(hf_lower.as_str()),
-                &mut visited_files,
+                &mut visited_entries,
                 &mut seen_dirs,
                 &mut targeted,
             );
@@ -971,7 +1121,7 @@ pub(crate) fn lookup_ps_maml_help_in_dirs(
         }
     }
 
-    visited_files = 0;
+    visited_entries = 0;
     seen_dirs.clear();
     let mut candidates = Vec::new();
     for root in roots {
@@ -979,7 +1129,7 @@ pub(crate) fn lookup_ps_maml_help_in_dirs(
             root,
             0,
             None,
-            &mut visited_files,
+            &mut visited_entries,
             &mut seen_dirs,
             &mut candidates,
         );
@@ -992,6 +1142,40 @@ pub(crate) fn lookup_ps_maml_help_in_dirs(
         }
     }
     None
+}
+
+fn split_type_prefix(desc: &str) -> Option<(&str, &str)> {
+    if !desc.starts_with('[') {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (idx, ch) in desc.char_indices() {
+        match ch {
+            '[' => depth += 1,
+            ']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    let end = idx + ch.len_utf8();
+                    return Some((&desc[..end], desc[end..].trim_start()));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn extract_format_param_hints(rest: &str) -> Option<&str> {
+    if !rest.starts_with("Parameter ") || !rest.ends_with(')') {
+        return None;
+    }
+    let open = rest.rfind(" (")?;
+    let inner = &rest[open + 2..rest.len() - 1];
+    let is_clr_hint = inner.starts_with("Required")
+        || inner.starts_with("Pos: ")
+        || inner.starts_with("Pipe: ")
+        || inner.starts_with("Range: ");
+    is_clr_hint.then_some(inner)
 }
 
 /// Applies lazily resolved [`PsCmdHelp`] documentation onto a PowerShell command [`Entry`]
@@ -1023,12 +1207,13 @@ pub(crate) fn apply_ps_help_to_entry(entry: &mut Entry, help: &PsCmdHelp) {
         if doc_trimmed.is_empty() {
             continue;
         }
-        if child.desc.starts_with('[') {
-            if let Some(end_bracket) = child.desc.find(']') {
-                let type_prefix = &child.desc[..=end_bracket];
+        if let Some((type_prefix, rest)) = split_type_prefix(&child.desc) {
+            if let Some(hints) = extract_format_param_hints(rest) {
+                child.desc = format!("{type_prefix} {doc_trimmed} ({hints})");
+            } else {
                 child.desc = format!("{type_prefix} {doc_trimmed}");
-                continue;
             }
+            continue;
         }
         child.desc = doc_trimmed.to_string();
     }
@@ -1395,5 +1580,192 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_apply_ps_help_preserves_array_generics_and_clr_hints() {
+        let mut cmd = Entry::new("Get-Process", "Get-Process", EntryKind::Cmdlet, "Module");
+        cmd.children = vec![
+            Entry::new(
+                "-Id",
+                "-Id (-PID)",
+                EntryKind::Param,
+                "[Int32[]] Parameter -Id (-PID) (Required, Pos: 0, Pipe: ByValue, Range: 1..100)",
+            ),
+            Entry::new(
+                "-Name",
+                "-Name",
+                EntryKind::Param,
+                "[String[]] Parameter -Name",
+            ),
+            Entry::new(
+                "-Props",
+                "-Props",
+                EntryKind::Param,
+                "[Dictionary[String,Object]] Parameter -Props (Pos: 1)",
+            ),
+            Entry::new(
+                "-AliasOnly",
+                "-AliasOnly (-A)",
+                EntryKind::Param,
+                "[String] Parameter -AliasOnly (-A)",
+            ),
+        ];
+
+        let help = PsCmdHelp {
+            synopsis: "Gets processes.".to_string(),
+            description: String::new(),
+            params: HashMap::from([
+                ("id".to_string(), "Specifies the process IDs.".to_string()),
+                ("name".to_string(), "Specifies process names.".to_string()),
+                ("props".to_string(), "Property map.".to_string()),
+                ("aliasonly".to_string(), "Alias parameter.".to_string()),
+            ]),
+        };
+
+        apply_ps_help_to_entry(&mut cmd, &help);
+
+        assert_eq!(
+            cmd.children[0].desc,
+            "[Int32[]] Specifies the process IDs. (Required, Pos: 0, Pipe: ByValue, Range: 1..100)"
+        );
+        assert_eq!(cmd.children[1].desc, "[String[]] Specifies process names.");
+        assert_eq!(
+            cmd.children[2].desc,
+            "[Dictionary[String,Object]] Property map. (Pos: 1)"
+        );
+        assert_eq!(cmd.children[3].desc, "[String] Alias parameter.");
+    }
+
+    #[test]
+    fn test_maml_parser_handles_self_closing_tags_with_whitespace() {
+        let maml = r#"<?xml version="1.0" encoding="utf-8"?>
+<helpItems schema="maml" xmlns="http://msh">
+  <command:command xmlns:maml="http://schemas.microsoft.com/maml/2004/10" xmlns:command="http://schemas.microsoft.com/maml/dev/command/2004/10">
+    <command:details>
+      <command:name>Get-SelfClose</command:name>
+      <maml:description>
+        <maml:para />
+        <maml:para>Clean synopsis.</maml:para>
+      </maml:description>
+    </command:details>
+    <maml:description xmlns:maml="http://schemas.microsoft.com/maml/2004/10" />
+    <command:parameters>
+      <command:parameter>
+        <maml:name>EmptyDesc</maml:name>
+        <maml:description />
+      </command:parameter>
+      <command:parameter>
+        <maml:name>NextParam</maml:name>
+        <maml:description>
+          <maml:para/>
+          <maml:para>Real doc for NextParam.</maml:para>
+        </maml:description>
+      </command:parameter>
+    </command:parameters>
+  </command:command>
+</helpItems>"#;
+
+        let map = parse_maml_help_xml(maml);
+        let help = map.get("get-selfclose").expect("command parsed");
+        assert_eq!(help.synopsis, "Clean synopsis.");
+        assert!(
+            help.description.is_empty(),
+            "self-closing top-level description must stay empty, got: {:?}",
+            help.description
+        );
+        assert!(
+            !help.params.contains_key("emptydesc"),
+            "self-closing parameter description must not steal sibling doc: {:?}",
+            help.params
+        );
+        assert_eq!(
+            help.params.get("nextparam").map(String::as_str),
+            Some("Real doc for NextParam.")
+        );
+    }
+
+    #[test]
+    fn test_maml_cached_lookup_avoids_reparsing_and_bounds_entries() {
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("zpane_maml_cached_{}_{uniq}", std::process::id()));
+        let mod_dir = root.join("Mod").join("en-US");
+        std::fs::create_dir_all(&mod_dir).unwrap();
+        let xml_path = mod_dir.join("Mod.dll-Help.xml");
+        let maml = r#"<?xml version="1.0" encoding="utf-8"?>
+<helpItems schema="maml" xmlns="http://msh">
+  <command:command xmlns:maml="http://schemas.microsoft.com/maml/2004/10" xmlns:command="http://schemas.microsoft.com/maml/dev/command/2004/10">
+    <command:details>
+      <command:name>Get-Alpha</command:name>
+      <maml:description><maml:para>Alpha synopsis.</maml:para></maml:description>
+    </command:details>
+  </command:command>
+  <command:command xmlns:maml="http://schemas.microsoft.com/maml/2004/10" xmlns:command="http://schemas.microsoft.com/maml/dev/command/2004/10">
+    <command:details>
+      <command:name>Get-Beta</command:name>
+      <maml:description><maml:para>Beta synopsis.</maml:para></maml:description>
+    </command:details>
+  </command:command>
+</helpItems>"#;
+        std::fs::write(&xml_path, maml).unwrap();
+
+        let mut parsed_files = HashSet::new();
+        let mut fallback_done = false;
+        let (found, extras) = lookup_ps_maml_help_in_dirs_cached(
+            "Get-Alpha",
+            Some("Mod.dll-Help.xml"),
+            std::slice::from_ref(&root),
+            &mut parsed_files,
+            &mut fallback_done,
+        );
+        assert_eq!(found.unwrap().synopsis, "Alpha synopsis.");
+        assert_eq!(extras.len(), 1);
+        assert_eq!(extras[0].0, "get-beta");
+        assert_eq!(parsed_files.len(), 1);
+
+        // Overwrite file on disk; cached path must not be re-parsed and fallback exhausts once.
+        std::fs::write(&xml_path, "<corrupted").unwrap();
+        let (miss1, extras1) = lookup_ps_maml_help_in_dirs_cached(
+            "Get-Missing",
+            None,
+            std::slice::from_ref(&root),
+            &mut parsed_files,
+            &mut fallback_done,
+        );
+        assert!(miss1.is_none());
+        assert!(extras1.is_empty());
+        assert!(fallback_done);
+
+        // Verify PS_METADATA_SCRIPT configures UTF-8 output encoding for PS 5.1.
+        assert!(PS_METADATA_SCRIPT
+            .contains("[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_run_ps_sync_command_with_timeout_kills_hanging_process() {
+        let start = Instant::now();
+        let err = run_ps_sync_command_with_timeout(
+            Path::new("/bin/sh"),
+            &["-c", "sleep 2"],
+            None,
+            Duration::from_millis(60),
+        )
+        .expect_err("sleeping process must time out");
+        assert!(
+            err.to_string().contains("timed out"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_millis(800),
+            "timeout took too long: {:?}",
+            start.elapsed()
+        );
     }
 }
