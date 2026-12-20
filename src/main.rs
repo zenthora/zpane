@@ -311,7 +311,8 @@ impl<T: TerminalIo> TerminalGuard<T> {
         io.enable_raw()?;
         let (mode, saved_inline_anchor) = if let Some(height_rows) = requested_inline_rows {
             if let Some(cur_row) = io.cursor_row() {
-                let anchor_row = ui::compute_anchor_row(cur_row, term_rows, height_rows);
+                let anchor_row =
+                    ui::compute_anchor_row(cur_row.saturating_add(1), term_rows, height_rows);
                 io.write_raw(&ui::inline_reserve_sequence(height_rows));
                 (
                     ui::DisplayMode::Inline {
@@ -354,13 +355,28 @@ impl<T: TerminalIo> TerminalGuard<T> {
     ) -> ui::DisplayMode {
         match (self.mode, next_inline_rows) {
             (ui::DisplayMode::Inline { anchor_row, .. }, Some(height_rows)) => {
-                let next_anchor = ui::compute_anchor_row(anchor_row, term_rows, height_rows);
-                self.mode = ui::DisplayMode::Inline {
-                    anchor_row: next_anchor,
-                    height_rows,
-                };
-                self.saved_inline_anchor = Some(next_anchor);
-                self.last_frame.clear();
+                if let Some((anchor, eff_height)) =
+                    ui::reconcile_inline_anchor(anchor_row, term_rows, height_rows)
+                {
+                    self.mode = ui::DisplayMode::Inline {
+                        anchor_row: anchor,
+                        height_rows: eff_height,
+                    };
+                    self.saved_inline_anchor = Some(anchor);
+                    self.last_frame.clear();
+                } else {
+                    use std::fmt::Write as _;
+                    let mut seq = String::with_capacity(48);
+                    let _ = write!(
+                        seq,
+                        "\x1b[{};1H\x1b[J\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H",
+                        anchor_row.max(1)
+                    );
+                    self.io.write_raw(&seq);
+                    self.saved_inline_anchor = Some(anchor_row);
+                    self.mode = ui::DisplayMode::FullAltScreen;
+                    self.last_frame.clear();
+                }
             }
             (ui::DisplayMode::Inline { anchor_row, .. }, None) => {
                 use std::fmt::Write as _;
@@ -377,26 +393,39 @@ impl<T: TerminalIo> TerminalGuard<T> {
             }
             (ui::DisplayMode::FullAltScreen, Some(height_rows)) => {
                 use std::fmt::Write as _;
-                self.io.write_raw("\x1b[?1049l");
-                let base_row = self.saved_inline_anchor.or_else(|| self.io.cursor_row());
-                if let Some(base) = base_row {
-                    let mut seq = String::with_capacity(height_rows + 32);
-                    if self.saved_inline_anchor.is_some() {
-                        let _ = write!(seq, "\x1b[{};1H", base.max(1));
+                if let Some(saved) = self.saved_inline_anchor {
+                    if let Some((anchor, eff_height)) =
+                        ui::reconcile_inline_anchor(saved, term_rows, height_rows)
+                    {
+                        let mut seq = String::with_capacity(32);
+                        let _ = write!(seq, "\x1b[?1049l\x1b[{};1H\x1b[?25l", anchor.max(1));
+                        self.io.write_raw(&seq);
+                        self.mode = ui::DisplayMode::Inline {
+                            anchor_row: anchor,
+                            height_rows: eff_height,
+                        };
+                        self.last_frame.clear();
                     }
-                    seq.push_str(&ui::inline_reserve_sequence(height_rows));
-                    self.io.write_raw(&seq);
-                    let anchor_row = ui::compute_anchor_row(base, term_rows, height_rows);
-                    self.mode = ui::DisplayMode::Inline {
-                        anchor_row,
-                        height_rows,
-                    };
-                    self.saved_inline_anchor = Some(anchor_row);
-                    self.last_frame.clear();
                 } else {
-                    self.io.write_raw("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H");
-                    self.mode = ui::DisplayMode::FullAltScreen;
-                    self.last_frame.clear();
+                    self.io.write_raw("\x1b[?1049l");
+                    if let Some(cur_row) = self.io.cursor_row() {
+                        let anchor_row = ui::compute_anchor_row(
+                            cur_row.saturating_add(1),
+                            term_rows,
+                            height_rows,
+                        );
+                        self.io.write_raw(&ui::inline_reserve_sequence(height_rows));
+                        self.mode = ui::DisplayMode::Inline {
+                            anchor_row,
+                            height_rows,
+                        };
+                        self.saved_inline_anchor = Some(anchor_row);
+                        self.last_frame.clear();
+                    } else {
+                        self.io.write_raw("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H");
+                        self.mode = ui::DisplayMode::FullAltScreen;
+                        self.last_frame.clear();
+                    }
                 }
             }
             (ui::DisplayMode::FullAltScreen, None) => {}
@@ -806,6 +835,18 @@ impl InitKeyChord {
         }
     }
 
+    fn render_fish_bind(self, func_name: &str) -> String {
+        match self.key {
+            InitKey::Tab if self.shift => format!(
+                "if test (string split . $version)[1] -ge 4\n    bind shift-tab {func_name}\nelse\n    bind -k btab {func_name}\nend\n"
+            ),
+            InitKey::F(n) => format!(
+                "if test (string split . $version)[1] -ge 4\n    bind f{n} {func_name}\nelse\n    bind -k f{n} {func_name}\nend\n"
+            ),
+            _ => format!("bind {} {func_name}\n", self.to_fish_bind()),
+        }
+    }
+
     fn to_nu_binding(self) -> (&'static str, String) {
         let modifier = match (self.ctrl, self.alt, self.shift) {
             (true, true, false) => "control_alt",
@@ -842,6 +883,14 @@ fn render_shell_init(target: ShellInitTarget, bind_mode: InitBindMode) -> String
     [Microsoft.PowerShell.PSConsoleReadLine]::GetBufferState([ref]$line, [ref]$cursor)
     if ($null -eq $line) { $line = '' }
     if ($null -eq $cursor -or $cursor -lt 0) { $cursor = $line.Length }
+    $clampedCursor = [Math]::Min($cursor, $line.Length)
+    $cursor = $clampedCursor
+    for ($i = 0; $i -lt $clampedCursor; $i++) {
+        if ([char]::IsHighSurrogate($line[$i]) -and ($i + 1) -lt $clampedCursor -and [char]::IsLowSurrogate($line[$i + 1])) {
+            $cursor--
+            $i++
+        }
+    }
 
     $tmp = $null
     $ctxFile = $null
@@ -1009,8 +1058,7 @@ end
 "#,
             );
             if let InitBindMode::Bind(chord) = bind_mode {
-                let seq = chord.to_fish_bind();
-                out.push_str(&format!("bind {seq} _zpane_fish\n"));
+                out.push_str(&chord.render_fish_bind("_zpane_fish"));
             }
             out
         }
@@ -1037,7 +1085,7 @@ end
             let accepted = (open --raw $tmp | str trim)
             if ($accepted | is-not-empty) {
                 commandline edit --replace $accepted
-                commandline set-cursor ($accepted | str length)
+                commandline set-cursor --end
             }
         }
     } catch { }
@@ -2010,8 +2058,13 @@ fn main() -> anyhow::Result<()> {
                 None
             };
             match guard.reconcile_resize(rh as usize, next_inline) {
-                ui::DisplayMode::Inline { anchor_row, .. } => {
+                ui::DisplayMode::Inline {
+                    anchor_row,
+                    height_rows,
+                } => {
                     session.set_anchor_row(Some(anchor_row));
+                    let next_vp = session.view().viewport.resized_inline(rw, height_rows);
+                    session.set_viewport(next_vp);
                 }
                 ui::DisplayMode::FullAltScreen => {
                     if session.anchor_row().is_some() {
@@ -2315,6 +2368,7 @@ mod tests {
         assert!(pwsh.contains("function Invoke-ZpaneWidget"));
         assert!(pwsh.contains("Set-PSReadLineKeyHandler -Chord 'Alt+m'"));
         assert!(pwsh.contains("--cursor \"$cursor\""));
+        assert!(pwsh.contains("IsHighSurrogate"));
         assert!(pwsh.contains("@(Get-Content -LiteralPath $histPath"));
         assert!(pwsh.contains("ReadAllText($tmp"));
         assert!(pwsh.contains("if (-not [string]::IsNullOrEmpty($line))"));
@@ -2353,6 +2407,7 @@ mod tests {
         assert!(nu.contains("def _zpane_widget []"));
         assert!(nu.contains("commandline get-cursor"));
         assert!(nu.contains("commandline edit --replace $accepted"));
+        assert!(nu.contains("commandline set-cursor --end"));
         assert!(nu.contains("$env.config.keybindings"));
         assert!(nu.contains("modifier: alt"));
         assert!(nu.contains("keycode: char_m"));
@@ -2470,14 +2525,19 @@ mod tests {
             render_shell_init(ShellInitTarget::Bash, InitBindMode::Bind(f2))
                 .contains("bind -x '\"\\eOQ\": _zpane_readline'")
         );
-        assert!(
-            render_shell_init(ShellInitTarget::Fish, InitBindMode::Bind(f2))
-                .contains("bind -k f2 _zpane_fish")
-        );
+        let fish_f2 = render_shell_init(ShellInitTarget::Fish, InitBindMode::Bind(f2));
+        assert!(fish_f2.contains("if test (string split . $version)[1] -ge 4"));
+        assert!(fish_f2.contains("bind f2 _zpane_fish"));
+        assert!(fish_f2.contains("bind -k f2 _zpane_fish"));
         assert!(
             render_shell_init(ShellInitTarget::Nushell, InitBindMode::Bind(f2))
                 .contains("keycode: f2")
         );
+
+        let shift_tab = InitKeyChord::parse("Shift+Tab").unwrap();
+        let fish_btab = render_shell_init(ShellInitTarget::Fish, InitBindMode::Bind(shift_tab));
+        assert!(fish_btab.contains("bind shift-tab _zpane_fish"));
+        assert!(fish_btab.contains("bind -k btab _zpane_fish"));
 
         // 3. Conflicts, misuse outside `init`, and shell-injection chords must fail cleanly
         for bad_args in [
@@ -3226,7 +3286,7 @@ borders = "plain"
 
     #[test]
     fn test_terminal_guard_inline_reservation_resize_fallback_and_drop_cleanup() {
-        // 1. Inline entry near bottom scrolls N-1 lines, moves up N-1, never emits alt-screen
+        // 1. Inline entry near bottom scrolls N lines (strictly below prompt), moves up N-1, never emits alt-screen
         let io = FakeTerminalIo::with_cursor_rows(&[Some(28)]);
         let mut guard = TerminalGuard::enter_with(io, 30, Some(15)).unwrap();
         assert_eq!(
@@ -3240,45 +3300,51 @@ borders = "plain"
         assert!(!guard.io.written.contains("\x1b[?1049h"));
         assert!(!guard.io.written.contains("\x1b[?1049l"));
         assert!(!guard.io.written.contains("\x1b[2J"));
-        assert_eq!(guard.io.written.matches('\n').count(), 14);
+        assert_eq!(guard.io.written.matches('\n').count(), 15);
         assert!(guard.io.written.contains("\x1b[14A"));
 
-        // 2. Resize shrinking inline height clamps anchor cleanly
+        // 2. Shrinking terminal when fewer than MIN_HEIGHT rows remain below anchor_row falls back to
+        //    FullAltScreen instead of shifting anchor_row upward into the prompt/scrollback.
         guard.io.written.clear();
-        let next = guard.reconcile_resize(25, Some(12));
-        assert_eq!(
-            next,
-            ui::DisplayMode::Inline {
-                anchor_row: 14,
-                height_rows: 12,
-            }
-        );
-
-        // 3. Resize below min_height clears inline region and transitions to FullAltScreen
-        guard.io.written.clear();
-        let fallback = guard.reconcile_resize(13, None);
+        let fallback = guard.reconcile_resize(25, Some(12));
         assert_eq!(fallback, ui::DisplayMode::FullAltScreen);
-        assert!(guard.io.written.starts_with("\x1b[14;1H\x1b[J"));
+        assert!(guard.io.written.starts_with("\x1b[16;1H\x1b[J"));
         assert!(guard.io.written.contains("\x1b[?1049h"));
 
-        // 4. Growing back above min_height exits alt-screen and re-anchors inline
+        // 3. Growing back enough for anchor_row=16 exits alt-screen and restores inline without re-scrolling
         guard.io.written.clear();
         let restored = guard.reconcile_resize(30, Some(15));
         assert_eq!(
             restored,
             ui::DisplayMode::Inline {
-                anchor_row: 14,
+                anchor_row: 16,
                 height_rows: 15,
             }
         );
-        assert!(guard.io.written.contains("\x1b[?1049l"));
+        assert_eq!(guard.io.written, "\x1b[?1049l\x1b[16;1H\x1b[?25l");
 
-        // 5. Dropping inline guard clears only from anchor_row and restores cursor without ?1049l
-        guard.io.written.clear();
-        let mut log = String::new();
-        // Verify cleanup output by taking ownership via drop wrapper
+        // 4. Shrinking while >= MIN_HEIGHT rows still remain below anchor_row clamps height without moving anchor
+        let mid_io = FakeTerminalIo::with_cursor_rows(&[Some(10)]);
+        let mut mid_guard = TerminalGuard::enter_with(mid_io, 30, Some(15)).unwrap();
+        assert_eq!(
+            mid_guard.mode(),
+            ui::DisplayMode::Inline {
+                anchor_row: 11,
+                height_rows: 15,
+            }
+        );
+        let clamped = mid_guard.reconcile_resize(24, Some(15));
+        assert_eq!(
+            clamped,
+            ui::DisplayMode::Inline {
+                anchor_row: 11,
+                height_rows: 14,
+            }
+        );
+
+        // 5. Dropping inline guard clears only from anchor_row (row 11) and returns cursor to prompt row 10
         drop(guard);
-        let _ = &mut log;
+        drop(mid_guard);
 
         // Separate inline guard to inspect exact Drop output via shared buffer
         struct SharedIo(std::rc::Rc<std::cell::RefCell<FakeTerminalIo>>);
@@ -3300,10 +3366,17 @@ borders = "plain"
             &[Some(10)],
         )));
         let g2 = TerminalGuard::enter_with(SharedIo(shared.clone()), 30, Some(15)).unwrap();
+        assert_eq!(
+            g2.mode(),
+            ui::DisplayMode::Inline {
+                anchor_row: 11,
+                height_rows: 15,
+            }
+        );
         shared.borrow_mut().written.clear();
         drop(g2);
         let dropped = shared.borrow();
-        assert_eq!(dropped.written, "\x1b[10;1H\x1b[J\x1b[?25h");
+        assert_eq!(dropped.written, "\x1b[11;1H\x1b[J\x1b[10;1H\x1b[?25h");
         assert!(dropped.raw_disabled);
         assert!(!dropped.written.contains("\x1b[?1049l"));
 
