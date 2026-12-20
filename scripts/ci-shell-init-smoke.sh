@@ -36,7 +36,7 @@ for shell_name in "$@"; do
             fish) fish --no-execute "${init_file}" ;;
             nu)
                 nu_out="$(nu --ide-check 10 "${init_file}")"
-                if [[ -n "${nu_out}" ]]; then
+                if printf '%s\n' "${nu_out}" | grep -q '"type":"diagnostic"'; then
                     echo "Error: 'zpane init nu' (${variant}) reported Nushell diagnostics: ${nu_out}" >&2
                     exit 1
                 fi
