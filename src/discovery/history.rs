@@ -1,9 +1,125 @@
-use super::catalog::{home_dir, non_empty_abs_env_path, read_tail_string, ShellDialect};
-use crate::sanitize::sanitize_single_line;
+use super::catalog::{home_dir, non_empty_abs_env_path, ShellDialect};
+use crate::sanitize::{sanitize_single_line, strip_help_text_escapes};
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::env;
-use std::path::PathBuf;
+use std::fs;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+const MAX_HISTORY_CMD_BYTES: usize = 4096;
+
+fn is_sqlite_file(path: &Path) -> bool {
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 16];
+    matches!(f.read_exact(&mut header), Ok(())) && &header == b"SQLite format 3\0"
+}
+
+fn unmetafy_zsh_bytes(raw: &[u8]) -> Vec<u8> {
+    if !raw.contains(&0x83) {
+        return raw.to_vec();
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < raw.len() {
+        if raw[i] == 0x83 {
+            if let Some(&next) = raw.get(i + 1) {
+                out.push(next ^ 0x20);
+                i += 2;
+                continue;
+            }
+        }
+        out.push(raw[i]);
+        i += 1;
+    }
+    out
+}
+
+fn read_tail_history_string(path: &Path, max_bytes: u64, unmetafy_zsh: bool) -> Option<String> {
+    let pre = fs::metadata(path).ok()?;
+    if !pre.file_type().is_file() {
+        return None;
+    }
+    let mut file = fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let len = meta.len();
+    let drop_first_line = if len > max_bytes {
+        file.seek(SeekFrom::Start(len - max_bytes)).ok()?;
+        true
+    } else {
+        false
+    };
+    let mut buf = Vec::with_capacity(len.min(max_bytes).min(65_536) as usize);
+    file.take(max_bytes).read_to_end(&mut buf).ok()?;
+    let decoded_bytes = if unmetafy_zsh {
+        unmetafy_zsh_bytes(&buf)
+    } else {
+        buf
+    };
+    let text = String::from_utf8_lossy(&decoded_bytes);
+    if drop_first_line {
+        if let Some((_, rest)) = text.split_once('\n') {
+            return Some(rest.to_string());
+        }
+    }
+    Some(text.into_owned())
+}
+
+fn is_unclosed_single_quote(s: &str) -> bool {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in s.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if !in_single => escaped = true,
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
+            _ => {}
+        }
+    }
+    in_single
+}
+
+fn append_bounded_part(buf: &mut String, part: &str) {
+    if part.is_empty() || buf.len() >= MAX_HISTORY_CMD_BYTES {
+        return;
+    }
+    let sep = usize::from(!buf.is_empty());
+    let avail = MAX_HISTORY_CMD_BYTES.saturating_sub(buf.len() + sep);
+    if avail == 0 {
+        return;
+    }
+    if sep == 1 {
+        buf.push(' ');
+    }
+    let mut end = part.len().min(avail);
+    while end > 0 && !part.is_char_boundary(end) {
+        end -= 1;
+    }
+    buf.push_str(&part[..end]);
+}
+
+fn is_fish_yaml_mapping_key(trimmed: &str) -> bool {
+    if trimmed.starts_with('#') {
+        return true;
+    }
+    let Some((key, _)) = trimmed.split_once(':') else {
+        return false;
+    };
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
 
 pub(super) const MAX_HISTORY_ITEMS: usize = 10_000;
 
@@ -92,7 +208,8 @@ pub fn parse_shell_history_from_str(
     let mut pending: Option<String> = None;
 
     for raw_line in raw.lines() {
-        let trimmed_end = raw_line.trim_end();
+        let no_eol = raw_line.trim_end_matches(['\r', '\n']);
+        let trimmed_end = no_eol.trim_end();
         let trimmed = trimmed_end.trim_start();
         match dialect {
             ShellDialect::Nushell => {
@@ -117,6 +234,7 @@ pub fn parse_shell_history_from_str(
                 } else if !trimmed.starts_with("when:")
                     && !trimmed.starts_with("paths:")
                     && !trimmed.starts_with('-')
+                    && !is_fish_yaml_mapping_key(trimmed)
                 {
                     extracted.push((Cow::Borrowed(trimmed), false));
                 }
@@ -128,23 +246,40 @@ pub fn parse_shell_history_from_str(
                     ShellDialect::Fish | ShellDialect::Nushell => unreachable!(),
                 };
                 if let Some(mut buf) = pending.take() {
-                    if has_odd_trailing_escape(trimmed, escape_char) {
-                        let part = &trimmed[..trimmed.len() - escape_char.len_utf8()];
-                        let part = part.trim_end();
-                        if !part.is_empty() && buf.len() < 4096 {
-                            if !buf.is_empty() {
-                                buf.push(' ');
-                            }
-                            buf.push_str(part);
+                    let starts_new_record = trimmed.starts_with('#')
+                        || (dialect == ShellDialect::Posix
+                            && strip_zsh_extended_timestamp(trimmed) != trimmed);
+                    if starts_new_record {
+                        if !buf.is_empty() {
+                            extracted.push((Cow::Owned(buf), false));
                         }
+                        if trimmed.starts_with('#') {
+                            continue;
+                        }
+                        let cmd = strip_zsh_extended_timestamp(trimmed);
+                        let raw_cmd = strip_zsh_extended_timestamp(no_eol.trim_start());
+                        if !cmd.is_empty() {
+                            if has_odd_trailing_escape(raw_cmd, escape_char)
+                                && !is_unclosed_single_quote(raw_cmd)
+                            {
+                                let prefix =
+                                    raw_cmd[..raw_cmd.len() - escape_char.len_utf8()].trim_end();
+                                pending = Some(prefix.to_string());
+                            } else {
+                                extracted.push((Cow::Borrowed(cmd), false));
+                            }
+                        }
+                        continue;
+                    }
+                    let raw_part = no_eol.trim_start();
+                    if has_odd_trailing_escape(raw_part, escape_char)
+                        && !(dialect == ShellDialect::Posix && is_unclosed_single_quote(raw_part))
+                    {
+                        let part = &raw_part[..raw_part.len() - escape_char.len_utf8()];
+                        append_bounded_part(&mut buf, part.trim_end());
                         pending = Some(buf);
                     } else {
-                        if !trimmed.is_empty() && buf.len() < 4096 {
-                            if !buf.is_empty() {
-                                buf.push(' ');
-                            }
-                            buf.push_str(trimmed);
-                        }
+                        append_bounded_part(&mut buf, trimmed);
                         if !buf.is_empty() {
                             extracted.push((Cow::Owned(buf), false));
                         }
@@ -155,16 +290,22 @@ pub fn parse_shell_history_from_str(
                 if trimmed.is_empty() || trimmed.starts_with('#') {
                     continue;
                 }
-                let cmd = if dialect == ShellDialect::Posix {
-                    strip_zsh_extended_timestamp(trimmed)
+                let raw_no_start = no_eol.trim_start();
+                let (cmd, raw_cmd) = if dialect == ShellDialect::Posix {
+                    (
+                        strip_zsh_extended_timestamp(trimmed),
+                        strip_zsh_extended_timestamp(raw_no_start),
+                    )
                 } else {
-                    trimmed
+                    (trimmed, raw_no_start)
                 };
                 if cmd.is_empty() {
                     continue;
                 }
-                if has_odd_trailing_escape(cmd, escape_char) {
-                    let prefix = cmd[..cmd.len() - escape_char.len_utf8()].trim_end();
+                if has_odd_trailing_escape(raw_cmd, escape_char)
+                    && !(dialect == ShellDialect::Posix && is_unclosed_single_quote(raw_cmd))
+                {
+                    let prefix = raw_cmd[..raw_cmd.len() - escape_char.len_utf8()].trim_end();
                     pending = Some(prefix.to_string());
                 } else {
                     extracted.push((Cow::Borrowed(cmd), false));
@@ -186,12 +327,17 @@ pub fn parse_shell_history_from_str(
         } else {
             raw_cmd
         };
-        let cleaned = sanitize_single_line(unescaped.trim());
-        if cleaned.is_empty() || cleaned.len() > 4096 {
+        let stripped = strip_help_text_escapes(unescaped.trim());
+        let cleaned = sanitize_single_line(stripped.as_ref());
+        if cleaned.is_empty() || cleaned.len() > MAX_HISTORY_CMD_BYTES {
             continue;
         }
-        let lower = cleaned.to_ascii_lowercase();
-        if seen.insert(lower) {
+        let dedup_key = if dialect.is_powershell() {
+            cleaned.to_ascii_lowercase()
+        } else {
+            cleaned.to_string()
+        };
+        if seen.insert(dedup_key) {
             out.push(cleaned.into_owned());
             if out.len() >= max_items {
                 break;
@@ -281,10 +427,12 @@ pub(super) fn detect_shell_history_with_source_from(
         ShellDialect::Posix => {
             if let Some(histfile) = histfile {
                 let trimmed = histfile.trim();
-                if !trimmed.is_empty() && !trimmed.contains('\0') {
-                    candidates.push(PathBuf::from(trimmed));
+                let p = PathBuf::from(trimmed);
+                if !trimmed.is_empty() && !trimmed.contains('\0') && p.is_absolute() {
+                    candidates.push(p);
                 }
             }
+            let zdotdir = non_empty_abs_env_path("ZDOTDIR");
             if let Some(home) = home {
                 let prefers_zsh = shell
                     .map(|s| {
@@ -293,19 +441,35 @@ pub(super) fn detect_shell_history_with_source_from(
                     })
                     .unwrap_or(false);
                 if prefers_zsh {
+                    if let Some(ref zdot) = zdotdir {
+                        candidates.push(zdot.join(".zsh_history"));
+                    }
                     candidates.push(home.join(".zsh_history"));
                     candidates.push(home.join(".bash_history"));
                 } else {
                     candidates.push(home.join(".bash_history"));
+                    if let Some(ref zdot) = zdotdir {
+                        candidates.push(zdot.join(".zsh_history"));
+                    }
                     candidates.push(home.join(".zsh_history"));
                 }
+            } else if let Some(ref zdot) = zdotdir {
+                candidates.push(zdot.join(".zsh_history"));
             }
         }
     }
 
     let mut first_readable: Option<PathBuf> = None;
     for path in candidates {
-        if let Some(raw) = read_tail_string(&path, MAX_HIST_BYTES) {
+        if dialect == ShellDialect::Nushell && is_sqlite_file(&path) {
+            continue;
+        }
+        let unmetafy_zsh = dialect == ShellDialect::Posix
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.contains("zsh"));
+        if let Some(raw) = read_tail_history_string(&path, MAX_HIST_BYTES, unmetafy_zsh) {
             if first_readable.is_none() {
                 first_readable = Some(path.clone());
             }
@@ -519,5 +683,72 @@ git status
         assert_eq!(ps_cmds, vec!["Get-Process"]);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_zsh_metafy_continuations_fish_keys_case_dedup_and_large_sqlite_skip() {
+        // 1. Zsh metafication: 0x83 followed by (byte ^ 0x20) restores UTF-8 bytes.
+        let orig = "echo café 🚀".as_bytes();
+        let mut metafied = Vec::new();
+        for &b in orig {
+            if (0x83..=0xa2).contains(&b) {
+                metafied.push(0x83);
+                metafied.push(b ^ 0x20);
+            } else {
+                metafied.push(b);
+            }
+        }
+        assert_eq!(unmetafy_zsh_bytes(&metafied), orig);
+
+        // 2. PowerShell backtick followed by trailing space is NOT a continuation
+        let ps = "Write-Host ok `   \nGet-Process\n";
+        assert_eq!(
+            parse_shell_history_from_str(ShellDialect::PowerShell, ps, 10),
+            vec!["Get-Process", "Write-Host ok `"]
+        );
+
+        // 3. Timestamp flushes pending continuation instead of gluing
+        let bash = "echo foo\\\n#1700000002\nls\n";
+        assert_eq!(
+            parse_shell_history_from_str(ShellDialect::Posix, bash, 10),
+            vec!["ls", "echo foo"]
+        );
+
+        // 4. Case-sensitive dedup on POSIX
+        let cs = "echo FOO\necho foo\n";
+        assert_eq!(
+            parse_shell_history_from_str(ShellDialect::Posix, cs, 10),
+            vec!["echo foo", "echo FOO"]
+        );
+
+        // 5. Unknown Fish YAML mapping keys & comments ignored
+        let fish = "- cmd: git status\n  id: 42\n  # comment\n  dir: /tmp\n";
+        assert_eq!(
+            parse_shell_history_from_str(ShellDialect::Fish, fish, 10),
+            vec!["git status"]
+        );
+
+        // 6. Oversized SQLite file named history.txt skipped via header check
+        let root = env::temp_dir().join(format!("zpane_hist_sqlite_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let nu_dir = root.join("nushell");
+        fs::create_dir_all(&nu_dir).unwrap();
+        let mut sqlite = b"SQLite format 3\0".to_vec();
+        sqlite.resize(300_000, b'x');
+        fs::write(nu_dir.join("history.txt"), &sqlite).unwrap();
+        let (_, nu_cmds) = detect_shell_history_with_source_from(
+            ShellDialect::Nushell,
+            10,
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            Some(&root),
+            None,
+        );
+        assert!(nu_cmds.is_empty());
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -2,7 +2,7 @@ use super::catalog::{cmp_ascii_case_insensitive, read_bounded_string_lossy, Shel
 use super::config::load_user_config;
 use super::history::detect_shell_history;
 use crate::model::{CwdEntry, RuntimeContext};
-use crate::sanitize::{has_disallowed_control, sanitize_single_line};
+use crate::sanitize::{is_unsafe_display_char, sanitize_single_line, strip_help_text_escapes};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -58,15 +58,17 @@ fn resolve_git_dir(start_dir: &Path) -> Option<PathBuf> {
         }
         if candidate.is_file() {
             if let Some(content) = read_bounded_string_lossy(&candidate, MAX_GIT_SMALL_BYTES) {
-                if let Some(rest) = content.trim().strip_prefix("gitdir:") {
-                    let trimmed = rest.trim();
-                    if !trimmed.is_empty() && !trimmed.contains('\0') {
-                        let git_path = PathBuf::from(trimmed);
-                        return Some(if git_path.is_absolute() {
-                            git_path
-                        } else {
-                            dir.join(git_path)
-                        });
+                if let Some(first_line) = content.lines().next() {
+                    if let Some(rest) = first_line.trim().strip_prefix("gitdir:") {
+                        let trimmed = rest.trim();
+                        if !trimmed.is_empty() && !trimmed.contains('\0') {
+                            let git_path = PathBuf::from(trimmed);
+                            return Some(if git_path.is_absolute() {
+                                git_path
+                            } else {
+                                dir.join(git_path)
+                            });
+                        }
                     }
                 }
             }
@@ -107,7 +109,8 @@ fn collect_git_refs(base: &Path, dir: &Path, depth: usize, out: &mut Vec<String>
             }
             if let Ok(rel) = path.strip_prefix(base) {
                 let raw_branch = rel.to_string_lossy().replace('\\', "/");
-                let clean = sanitize_single_line(&raw_branch);
+                let stripped = strip_help_text_escapes(&raw_branch);
+                let clean = sanitize_single_line(stripped.as_ref());
                 if !clean.is_empty() {
                     out.push(clean.into_owned());
                 }
@@ -139,6 +142,7 @@ pub(super) fn detect_git_context_in(start_dir: &Path) -> (Option<String>, Vec<St
     };
     let common_dir = resolve_git_common_dir(&git_dir);
 
+    let mut is_detached_head = false;
     let current =
         read_bounded_string_lossy(&git_dir.join("HEAD"), MAX_GIT_SMALL_BYTES).and_then(|head| {
             let trimmed = head.trim();
@@ -146,12 +150,14 @@ pub(super) fn detect_git_context_in(start_dir: &Path) -> (Option<String>, Vec<St
                 Some(branch.to_string())
             } else if let Some(other_ref) = trimmed.strip_prefix("ref: ") {
                 Some(other_ref.to_string())
-            } else if !trimmed.is_empty() {
+            } else if trimmed.len() >= 7 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                is_detached_head = true;
                 Some(trimmed.chars().take(8).collect())
             } else {
                 None
             }?;
-            let clean = sanitize_single_line(&raw);
+            let stripped = strip_help_text_escapes(&raw);
+            let clean = sanitize_single_line(stripped.as_ref());
             (!clean.is_empty()).then(|| clean.into_owned())
         });
 
@@ -169,7 +175,8 @@ pub(super) fn detect_git_context_in(start_dir: &Path) -> (Option<String>, Vec<St
     let mut packed_seen = HashSet::new();
     for dir in [&common_dir, &git_dir] {
         let packed_path = dir.join("packed-refs");
-        if !packed_seen.insert(packed_path.clone()) {
+        let dedup_key = fs::canonicalize(&packed_path).unwrap_or_else(|_| packed_path.clone());
+        if !packed_seen.insert(dedup_key) {
             continue;
         }
         if let Some(packed) = read_bounded_string_lossy(&packed_path, MAX_GIT_PACKED_REFS_BYTES) {
@@ -183,7 +190,8 @@ pub(super) fn detect_git_context_in(start_dir: &Path) -> (Option<String>, Vec<St
                 }
                 if let Some((_, ref_name)) = line.split_once(char::is_whitespace) {
                     if let Some(branch) = ref_name.trim().strip_prefix("refs/heads/") {
-                        let clean = sanitize_single_line(branch);
+                        let stripped = strip_help_text_escapes(branch);
+                        let clean = sanitize_single_line(stripped.as_ref());
                         if !clean.is_empty() {
                             branches.push(clean.into_owned());
                         }
@@ -195,9 +203,11 @@ pub(super) fn detect_git_context_in(start_dir: &Path) -> (Option<String>, Vec<St
     branches.sort();
     branches.dedup();
 
-    if let Some(ref cur) = current {
-        branches.retain(|b| b != cur);
-        branches.insert(0, cur.clone());
+    if !is_detached_head {
+        if let Some(ref cur) = current {
+            branches.retain(|b| b != cur);
+            branches.insert(0, cur.clone());
+        }
     }
 
     (current, branches)
@@ -214,10 +224,16 @@ fn scan_cwd_entries(dir: &Path) -> Vec<CwdEntry> {
         .filter_map(|e| {
             let os_name = e.file_name();
             let name_str = os_name.to_str()?;
-            if name_str.is_empty() || has_disallowed_control(name_str) {
+            if name_str.is_empty() || name_str.chars().any(is_unsafe_display_char) {
                 return None;
             }
-            let is_dir = e.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+            let is_dir = match e.file_type() {
+                Ok(ft) if ft.is_symlink() => {
+                    fs::metadata(e.path()).map(|m| m.is_dir()).unwrap_or(false)
+                }
+                Ok(ft) => ft.is_dir(),
+                Err(_) => false,
+            };
             let name = os_name.into_string().ok()?;
             Some(CwdEntry { name, is_dir })
         })
@@ -375,6 +391,45 @@ mod tests {
         let cwd = scan_cwd_entries(&root);
         let names: Vec<(&str, bool)> = cwd.iter().map(|e| (e.name.as_str(), e.is_dir)).collect();
         assert_eq!(names, vec![("sub_dir", true), ("safe.txt", false)]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_detached_head_validation_zero_width_cwd_and_symlink_dir() {
+        let root = env::temp_dir().join(format!("zpane_ctx_edge_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let git_dir = root.join(".git");
+        fs::create_dir_all(git_dir.join("refs").join("heads")).unwrap();
+        fs::write(
+            git_dir.join("refs").join("heads").join("main"),
+            b"0123456789abcdef\n",
+        )
+        .unwrap();
+        fs::write(
+            git_dir.join("HEAD"),
+            b"0123456789abcdef0123456789abcdef01234567\n",
+        )
+        .unwrap();
+        let (cur, branches) = detect_git_context_in(&root);
+        assert_eq!(cur.as_deref(), Some("01234567"));
+        assert_eq!(branches, vec!["main"]);
+
+        // Invalid non-hex HEAD is ignored
+        fs::write(git_dir.join("HEAD"), b"not-a-sha-value\n").unwrap();
+        let (bad_cur, _) = detect_git_context_in(&root);
+        assert_eq!(bad_cur, None);
+
+        // Zero-width char filename rejected
+        let _ = fs::write(root.join("zero\u{200b}width.txt"), b"bad");
+        fs::create_dir_all(root.join("real_dir")).unwrap();
+        #[cfg(unix)]
+        {
+            let _ = std::os::unix::fs::symlink(root.join("real_dir"), root.join("link_dir"));
+        }
+        let cwd = scan_cwd_entries(&root);
+        assert!(!cwd.iter().any(|e| e.name.contains('\u{200b}')));
+        #[cfg(unix)]
+        assert!(cwd.iter().any(|e| e.name == "link_dir" && e.is_dir));
         let _ = fs::remove_dir_all(&root);
     }
 }

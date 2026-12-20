@@ -148,12 +148,12 @@ impl ShellDialect {
         }
         if has_nu_version {
             (ShellDialect::Nushell, "NU_VERSION".to_string())
+        } else if has_fish_version {
+            (ShellDialect::Fish, "FISH_VERSION".to_string())
         } else if has_ps_module_path {
             (ShellDialect::PowerShell, "PSModulePath".to_string())
         } else if is_windows {
             (ShellDialect::PowerShell, "OS default (Windows)".to_string())
-        } else if has_fish_version {
-            (ShellDialect::Fish, "FISH_VERSION".to_string())
         } else if let Some(s) = shell
             .map(str::trim)
             .filter(|s| *s == "fish" || s.ends_with("/fish"))
@@ -202,14 +202,17 @@ impl ShellDialect {
 
     /// Formats an environment variable reference in this dialect's syntax.
     fn env_token(self, name: &str) -> String {
-        let mut out = String::with_capacity(name.len() + 5);
         match self {
-            ShellDialect::PowerShell => out.push_str("$env:"),
-            ShellDialect::Nushell => out.push_str("$env."),
-            ShellDialect::Posix | ShellDialect::Fish => out.push('$'),
+            ShellDialect::PowerShell => {
+                if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                    format!("$env:{name}")
+                } else {
+                    format!("${{env:{name}}}")
+                }
+            }
+            ShellDialect::Nushell => format!("$env.{name}"),
+            ShellDialect::Posix | ShellDialect::Fish => format!("${name}"),
         }
-        out.push_str(name);
-        out
     }
 
     /// Returns the path-list separator for this dialect on the given OS family.
@@ -234,6 +237,9 @@ impl ShellDialect {
     /// Whether an environment variable holds a list of paths that should be split into entries
     /// on the given OS family.
     fn is_path_list_for_os(self, name: &str, value: &str, is_windows: bool) -> bool {
+        if name.eq_ignore_ascii_case("PATHEXT") || value.contains("://") {
+            return false;
+        }
         value.contains(self.path_sep_for_os(is_windows))
             && (contains_ignore_ascii_case(name, "PATH")
                 || ends_with_ignore_ascii_case(name, "DIRS"))
@@ -246,23 +252,20 @@ impl ShellDialect {
 
     /// Returns common built-in and special variable entries for this shell dialect.
     pub fn common_var_entries(self) -> Vec<Entry> {
-        let pwd = sanitize_single_line(
+        let pwd = sanitize_context_single_line(
             &env::current_dir()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
-        )
-        .into_owned();
+        );
 
         match self {
             ShellDialect::PowerShell => {
-                let home = sanitize_single_line(
+                let home = sanitize_context_single_line(
                     &env::var("USERPROFILE")
                         .or_else(|_| env::var("HOME"))
                         .unwrap_or_default(),
-                )
-                .into_owned();
-                let temp =
-                    sanitize_single_line(&env::temp_dir().display().to_string()).into_owned();
+                );
+                let temp = sanitize_context_single_line(&env::temp_dir().display().to_string());
                 let profile = if cfg!(windows) {
                     format!("{home}\\Documents\\PowerShell\\Microsoft.PowerShell_profile.ps1")
                 } else {
@@ -289,9 +292,8 @@ impl ShellDialect {
                 ]
             }
             ShellDialect::Posix | ShellDialect::Fish => {
-                let var =
-                    |k: &str| sanitize_single_line(&env::var(k).unwrap_or_default()).into_owned();
-                let tmp = sanitize_single_line(
+                let var = |k: &str| sanitize_context_single_line(&env::var(k).unwrap_or_default());
+                let tmp = sanitize_context_single_line(
                     &env::var("TMPDIR")
                         .ok()
                         .filter(|s| !s.trim().is_empty())
@@ -302,8 +304,7 @@ impl ShellDialect {
                                 "/tmp".to_string()
                             }
                         }),
-                )
-                .into_owned();
+                );
                 let mut vars = Vec::with_capacity(8);
                 vars.extend([
                     Entry::new("$PWD", "$PWD (Current Dir)", EntryKind::Var, pwd)
@@ -466,21 +467,55 @@ pub(super) fn is_safe_command_token(name: &str) -> bool {
         && !name.starts_with('-')
         && name != "."
         && name != ".."
-        && !name
-            .chars()
-            .any(|c| is_disallowed_control(c) || c.is_whitespace())
+        && !name.chars().any(|c| {
+            is_disallowed_control(c)
+                || c.is_whitespace()
+                || matches!(
+                    c,
+                    ';' | '|'
+                        | '&'
+                        | '$'
+                        | '`'
+                        | '\''
+                        | '"'
+                        | '('
+                        | ')'
+                        | '<'
+                        | '>'
+                        | '*'
+                        | '?'
+                        | '\\'
+                )
+        })
 }
 
-fn is_valid_env_var_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 256
-        && name.bytes().enumerate().all(|(idx, b)| {
+fn is_valid_env_var_name_for_dialect(dialect: ShellDialect, name: &str) -> bool {
+    if name.is_empty() || name.len() > 256 {
+        return false;
+    }
+    match dialect {
+        ShellDialect::PowerShell => {
+            let first = name.as_bytes()[0];
+            (first.is_ascii_alphabetic() || first == b'_')
+                && name.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'(' | b')')
+                })
+        }
+        ShellDialect::Nushell => {
+            let first = name.as_bytes()[0];
+            (first.is_ascii_alphabetic() || first == b'_')
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        }
+        ShellDialect::Posix | ShellDialect::Fish => name.bytes().enumerate().all(|(idx, b)| {
             if idx == 0 {
                 b.is_ascii_alphabetic() || b == b'_'
             } else {
                 b.is_ascii_alphanumeric() || b == b'_'
             }
-        })
+        }),
+    }
 }
 
 /// Quotes a literal string safely for `dialect` using single-quoting rules after stripping
@@ -883,6 +918,42 @@ impl EnvSource for OsEnv {
     }
 }
 
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn windows_pathext_rank(ext: &str, pathext_list: &[String]) -> Option<usize> {
+    const DEFAULT_PATHEXT: &[&str] = &[".com", ".exe", ".bat", ".cmd"];
+    if ext.is_empty() {
+        return None;
+    }
+    let dotted = if ext.starts_with('.') {
+        Cow::Borrowed(ext)
+    } else {
+        Cow::Owned(format!(".{ext}"))
+    };
+    if pathext_list.is_empty() {
+        DEFAULT_PATHEXT
+            .iter()
+            .position(|cand| cand.eq_ignore_ascii_case(dotted.as_ref()))
+    } else {
+        pathext_list
+            .iter()
+            .position(|cand| cand.eq_ignore_ascii_case(dotted.as_ref()))
+    }
+}
+
+#[cfg(windows)]
+fn collect_windows_pathext() -> Vec<String> {
+    env::var("PATHEXT")
+        .ok()
+        .map(|raw| {
+            raw.split(';')
+                .map(str::trim)
+                .filter(|s| s.starts_with('.') && s.len() >= 2)
+                .map(str::to_ascii_lowercase)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Returns the command name for a PATH entry if it is a launchable executable on this platform.
 fn executable_name<'a>(entry: &fs::DirEntry, path: &'a Path) -> Option<&'a str> {
     #[cfg(windows)]
@@ -890,11 +961,13 @@ fn executable_name<'a>(entry: &fs::DirEntry, path: &'a Path) -> Option<&'a str> 
         if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
             return None;
         }
+        let meta = fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
         let ext = path.extension()?.to_str()?;
-        if ext.eq_ignore_ascii_case("exe")
-            || ext.eq_ignore_ascii_case("cmd")
-            || ext.eq_ignore_ascii_case("bat")
-        {
+        let pathext = collect_windows_pathext();
+        if windows_pathext_rank(ext, &pathext).is_some() {
             return path.file_stem()?.to_str();
         }
         None
@@ -925,14 +998,14 @@ where
     for (k, v) in vars {
         // Windows exposes hidden per-drive CWD entries like `=C:` and `=ExitCode` in env blocks;
         // also skip hostile env names that cannot be safely emitted as shell variable tokens.
-        if k.starts_with('=') || !is_valid_env_var_name(&k) {
+        if k.starts_with('=') || !is_valid_env_var_name_for_dialect(dialect, &k) {
             continue;
         }
-        let clean_v = sanitize_single_line(&v);
+        let clean_v = sanitize_context_single_line(&v);
         let token = dialect.env_token(&k);
-        let mut entry = Entry::new(&token, &k, EntryKind::Env, clean_v.as_ref());
+        let mut entry = Entry::new(&token, &k, EntryKind::Env, clean_v.as_str());
 
-        if dialect.is_path_list(&k, clean_v.as_ref()) {
+        if dialect.is_path_list(&k, clean_v.as_str()) {
             for part in clean_v.split(list_sep).filter(|s| !s.is_empty()) {
                 if let Some(quoted) = quote_shell_literal(dialect, part) {
                     entry.children.push(Entry::new(
@@ -1007,15 +1080,14 @@ fn build_var_scope_entry(dialect: ShellDialect, ctx: &RuntimeContext) -> Entry {
     let mut root = Entry::scope_root("$", label, EntryKind::Var, desc);
     root.children = dialect.common_var_entries();
     if let Some(ref branch) = ctx.git_branch {
-        let sanitized = sanitize_single_line(branch.trim());
-        let trimmed = sanitized.trim();
+        let trimmed = sanitize_context_single_line(branch);
         if !trimmed.is_empty() {
-            if let Some(quoted) = quote_shell_literal(dialect, trimmed) {
+            if let Some(quoted) = quote_shell_literal(dialect, &trimmed) {
                 let mut branch_entry = Entry::new(
                     &quoted,
                     format!("$GIT_BRANCH ({trimmed})"),
                     EntryKind::Value,
-                    trimmed,
+                    &trimmed,
                 )
                 .with_literal(true);
                 branch_entry.children.push(Entry::new(
@@ -1123,6 +1195,9 @@ fn drain_ordered(
 fn child_dedup_key(c: &Entry) -> (bool, String) {
     if c.is_placeholder() {
         (true, c.label.to_ascii_lowercase())
+    } else if c.text.len() == 2 && c.text.starts_with('-') {
+        // Preserve case for distinct single-char short flags such as `-r` vs `-R`.
+        (false, c.text.clone())
     } else {
         (false, c.text.to_ascii_lowercase())
     }
@@ -1132,7 +1207,9 @@ fn merge_spec_into_entry(target: &mut Entry, spec: Entry) {
     if !spec.desc.is_empty() {
         if target.desc.is_empty() {
             target.desc = spec.desc;
-        } else if !target.desc.contains(&spec.desc) {
+        } else if !target.desc.eq_ignore_ascii_case(&spec.desc)
+            && !target.desc.ends_with(&format!("— {}", spec.desc))
+        {
             target.desc = format!("{} — {}", spec.desc, target.desc);
         }
     }
@@ -1172,7 +1249,7 @@ pub(super) fn load_catalog_with_context(
     // 0. Active shell session history at the top of Pane 1
     let mut hist_seen = HashSet::with_capacity(ctx.history.len());
     for cmd in &ctx.history {
-        let clean = sanitize_single_line(cmd.trim());
+        let clean = sanitize_context_single_line(cmd);
         let trimmed = clean.trim();
         if trimmed.is_empty() || !hist_seen.insert(trimmed.to_ascii_lowercase()) {
             continue;
@@ -1316,7 +1393,16 @@ pub(super) fn load_catalog_with_context(
         if disabled.contains(&key) || !seen_spec_cmds.insert(key.clone()) {
             continue;
         }
-        if let Some(cli_entry) = cli_map.get_mut(&key) {
+        let has_cli = cli_map.contains_key(&key);
+        let has_ps = ps_map.contains_key(&key);
+        if has_cli && has_ps {
+            if let Some(cli_entry) = cli_map.get_mut(&key) {
+                merge_spec_into_entry(cli_entry, spec_entry.clone());
+            }
+            if let Some(ps_entry) = ps_map.get_mut(&key) {
+                merge_spec_into_entry(ps_entry, spec_entry);
+            }
+        } else if let Some(cli_entry) = cli_map.get_mut(&key) {
             merge_spec_into_entry(cli_entry, spec_entry);
         } else if let Some(ps_entry) = ps_map.get_mut(&key) {
             merge_spec_into_entry(ps_entry, spec_entry);
@@ -1334,7 +1420,16 @@ pub(super) fn load_catalog_with_context(
         if disabled.contains(&key) {
             continue;
         }
-        if let Some(cli_entry) = cli_map.get_mut(&key) {
+        let has_cli = cli_map.contains_key(&key);
+        let has_ps = ps_map.contains_key(&key);
+        if has_cli && has_ps {
+            if let Some(cli_entry) = cli_map.get_mut(&key) {
+                merge_project_task_spec_into_entry(cli_entry, task_spec.clone());
+            }
+            if let Some(ps_entry) = ps_map.get_mut(&key) {
+                merge_project_task_spec_into_entry(ps_entry, task_spec);
+            }
+        } else if let Some(cli_entry) = cli_map.get_mut(&key) {
             merge_project_task_spec_into_entry(cli_entry, task_spec);
         } else if let Some(ps_entry) = ps_map.get_mut(&key) {
             merge_project_task_spec_into_entry(ps_entry, task_spec);
@@ -1348,7 +1443,7 @@ pub(super) fn load_catalog_with_context(
         .map(str::trim)
         .filter(|b| !b.is_empty())
     {
-        let clean_branch = sanitize_single_line(branch);
+        let clean_branch = sanitize_context_single_line(branch);
         if !clean_branch.is_empty() {
             if let Some(git_entry) = cli_map.get_mut("git") {
                 git_entry.desc = format!("[branch: {clean_branch}] {}", git_entry.desc);
@@ -2554,5 +2649,89 @@ commands:
             .expect("session function in Pane 1");
         assert_eq!(fn_entry.desc, "Live helper");
         assert!(!catalog.iter().any(|e| e.text.contains("rm -rf")));
+    }
+
+    #[test]
+    fn test_catalog_shadowed_spec_fish_precedence_pathext_url_metachars_flags_and_ansi() {
+        // 1. FISH_VERSION overrides PSModulePath
+        assert_eq!(
+            ShellDialect::from_env(None, true, true, false, None, false),
+            ShellDialect::Fish
+        );
+
+        // 2. PATHEXT and URLs are not path lists
+        assert!(!ShellDialect::PowerShell.is_path_list_for_os("PATHEXT", ".COM;.EXE;.BAT", true));
+        assert!(!ShellDialect::Posix.is_path_list_for_os("API_PATH", "https://example.com", false));
+
+        // 3. Metacharacters blocked in command tokens, `[` still allowed
+        assert!(is_safe_command_token("["));
+        for bad in ["a;b", "a|b", "a&b", "$foo", "`id`", "a'b", "a\"b", "a(b)"] {
+            assert!(!is_safe_command_token(bad), "{bad} should be rejected");
+        }
+
+        // 4. PowerShell ${env:ProgramFiles(x86)} and ANSI stripping
+        let ps_scope = build_env_scope_entry_from_vars(
+            ShellDialect::PowerShell,
+            vec![
+                (
+                    "ProgramFiles(x86)".to_string(),
+                    "C:\\Program Files (x86)".to_string(),
+                ),
+                ("COLOR_VAR".to_string(), "\x1b[31mred\x1b[0m".to_string()),
+            ],
+        );
+        assert!(ps_scope
+            .children
+            .iter()
+            .any(|c| c.text == "${env:ProgramFiles(x86)}"));
+        assert_eq!(
+            ps_scope
+                .children
+                .iter()
+                .find(|c| c.label == "COLOR_VAR")
+                .unwrap()
+                .desc,
+            "red"
+        );
+
+        // 5. Short flags `-r` and `-R` stay distinct when merging specs; short desc kept
+        let mut target = Entry::new("ls", "ls", EntryKind::Cli, "/usr/bin/ls");
+        target
+            .children
+            .push(Entry::new("-r", "-r", EntryKind::Flag, "reverse"));
+        let mut spec = Entry::new("ls", "ls", EntryKind::Cli, "ls");
+        spec.children
+            .push(Entry::new("-R", "-R", EntryKind::Flag, "recursive"));
+        merge_spec_into_entry(&mut target, spec);
+        assert!(target.children.iter().any(|c| c.text == "-r"));
+        assert!(target.children.iter().any(|c| c.text == "-R"));
+        assert_eq!(target.desc, "ls — /usr/bin/ls");
+
+        // 6. Spec merged into both cli_map and ps_map survives shadowing by shell alias
+        let bin_dir = PathBuf::from("/fake/bin");
+        let fake = FakeEnv {
+            vars: Vec::new(),
+            path_dirs: vec![bin_dir.clone()],
+            bins: HashMap::from([(
+                bin_dir,
+                vec![("mycmd".to_string(), PathBuf::from("/fake/bin/mycmd"))],
+            )]),
+            ps_metadata: None,
+            specs: vec![(
+                "mycmd.yaml".to_string(),
+                "name: mycmd\nflags:\n  --special: special flag\n".to_string(),
+            )],
+            user_config: UserConfig::default(),
+            shell_rc: vec![(".bashrc".to_string(), "alias mycmd='mycmd -x'".to_string())],
+        };
+        let cat = load_catalog_with(ShellDialect::Posix, &fake);
+        let mycmd = cat.iter().find(|e| e.text == "mycmd").expect("mycmd");
+        assert!(mycmd.children.iter().any(|c| c.text == "--special"));
+
+        // 7. Windows PATHEXT precedence
+        let list = vec![".com".to_string(), ".exe".to_string(), ".cmd".to_string()];
+        assert_eq!(windows_pathext_rank("exe", &list), Some(1));
+        assert_eq!(windows_pathext_rank(".CMD", &list), Some(2));
+        assert_eq!(windows_pathext_rank("txt", &list), None);
     }
 }
