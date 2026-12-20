@@ -357,8 +357,8 @@ pub enum DisplayMode {
 }
 
 /// Resolves the inline row count for a terminal with `term_rows`, returning `None` when
-/// full alternate screen should be used (`unset`, `100%`, `term_rows < min_height`, or
-/// resolved height `< Viewport::MIN_HEIGHT`).
+/// full alternate screen should be used (`unset`, `100%`, `Rows(rows)` where `rows >= term_rows`,
+/// `term_rows < min_height`, or resolved height `< Viewport::MIN_HEIGHT`).
 pub fn resolve_inline_height(
     term_rows: usize,
     height_spec: Option<HeightSpec>,
@@ -371,7 +371,8 @@ pub fn resolve_inline_height(
     let resolved = match height_spec? {
         HeightSpec::Percent(100) => return None,
         HeightSpec::Percent(pct) => (term_rows * (pct as usize).min(100)) / 100,
-        HeightSpec::Rows(rows) => rows.min(term_rows),
+        HeightSpec::Rows(rows) if rows >= term_rows => return None,
+        HeightSpec::Rows(rows) => rows,
     };
     (resolved >= Viewport::MIN_HEIGHT).then_some(resolved)
 }
@@ -1076,9 +1077,38 @@ fn wrap_display_lines_bounded(text: &str, max_width: usize, max_lines: usize) ->
         if lines.len() >= max_lines {
             break;
         }
+        let mut raw_indent = 0usize;
+        for ch in raw_line.chars() {
+            match ch {
+                ' ' => raw_indent += 1,
+                '\t' => raw_indent += 2,
+                _ => break,
+            }
+        }
         strip_escapes_and_controls_into(raw_line, &mut clean_line);
+        let has_words = clean_line.split_whitespace().next().is_some();
+        if !has_words {
+            lines.push(String::new());
+            continue;
+        }
+        let indent_w = if max_width <= 1 {
+            0
+        } else {
+            raw_indent.min(max_width / 2)
+        };
+        let eff_max_w = max_width - indent_w;
         let mut cur = String::new();
         let mut cur_w = 0usize;
+        let push_indented = |lines: &mut Vec<String>, text: String, iw: usize| {
+            if iw == 0 {
+                lines.push(text);
+            } else {
+                let mut prefixed = String::with_capacity(iw + text.len());
+                push_repeated_space(&mut prefixed, iw);
+                prefixed.push_str(&text);
+                lines.push(prefixed);
+            }
+        };
         for word in clean_line.split_whitespace() {
             let word_w: usize = if is_printable_ascii(word) {
                 word.len()
@@ -1088,7 +1118,7 @@ fn wrap_display_lines_bounded(text: &str, max_width: usize, max_lines: usize) ->
                     .sum()
             };
             let space_w = usize::from(!cur.is_empty());
-            if cur_w + space_w + word_w <= max_width {
+            if cur_w + space_w + word_w <= eff_max_w {
                 if space_w == 1 {
                     cur.push(' ');
                     cur_w += 1;
@@ -1097,23 +1127,23 @@ fn wrap_display_lines_bounded(text: &str, max_width: usize, max_lines: usize) ->
                 cur_w += word_w;
             } else {
                 if !cur.is_empty() {
-                    lines.push(std::mem::take(&mut cur));
+                    push_indented(&mut lines, std::mem::take(&mut cur), indent_w);
                     if lines.len() >= max_lines {
                         break;
                     }
                     cur_w = 0;
                 }
-                if word_w <= max_width {
+                if word_w <= eff_max_w {
                     cur.push_str(word);
                     cur_w = word_w;
                 } else {
                     for ch in word.chars() {
                         let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
-                        if cw > max_width {
+                        if cw > eff_max_w {
                             continue;
                         }
-                        if cur_w + cw > max_width && !cur.is_empty() {
-                            lines.push(std::mem::take(&mut cur));
+                        if cur_w + cw > eff_max_w && !cur.is_empty() {
+                            push_indented(&mut lines, std::mem::take(&mut cur), indent_w);
                             if lines.len() >= max_lines {
                                 break;
                             }
@@ -1135,7 +1165,7 @@ fn wrap_display_lines_bounded(text: &str, max_width: usize, max_lines: usize) ->
             break;
         }
         if !cur.is_empty() {
-            lines.push(cur);
+            push_indented(&mut lines, cur, indent_w);
         } else {
             lines.push(String::new());
         }
@@ -1415,9 +1445,7 @@ fn write_pane2_breadcrumb_header(
         } else {
             let _ = write!(compact, " 2. {last_seg} ({visible_len}) ");
         }
-        if display_width_sanitized(&compact) <= w2 {
-            *out = compact;
-        }
+        *out = compact;
     }
 }
 
@@ -1491,10 +1519,37 @@ fn write_inspector_header(
     let _ = write!(out, " 3. [{arrows}{start_row}-{end_row}/{total_rows}] ");
 }
 
-const FOOTER_PS: &str = " [↑/↓|Ctrl+N/P] Move  [←/→] Pane  [Type] Filter  [Tab] Append  [Ctrl+U] Clear  [F1] Inspect  [Ctrl+R] Sync PS  [Ctrl+O] Pipe  [Enter] Accept  [Esc]";
-const FOOTER_RELOAD: &str = " [↑/↓|Ctrl+N/P] Move  [←/→] Pane  [Type] Filter  [Tab] Append  [Ctrl+U] Clear  [F1] Inspect  [Ctrl+R] Reload  [Ctrl+O] Pipe  [Enter] Accept  [Esc]";
-const FOOTER_PS_ASCII: &str = " [^/v|Ctrl+N/P] Move  [</>] Pane  [Type] Filter  [Tab] Append  [Ctrl+U] Clear  [F1] Inspect  [Ctrl+R] Sync PS  [Ctrl+O] Pipe  [Enter] Accept  [Esc]";
-const FOOTER_RELOAD_ASCII: &str = " [^/v|Ctrl+N/P] Move  [</>] Pane  [Type] Filter  [Tab] Append  [Ctrl+U] Clear  [F1] Inspect  [Ctrl+R] Reload  [Ctrl+O] Pipe  [Enter] Accept  [Esc]";
+const FOOTER_PS_FULL: &str = " [↑/↓|Ctrl+N/P] Move  [←/→] Pane  [Type] Filter  [Tab] Append  [Ctrl+U] Clear  [F1] Inspect  [Ctrl+R] Sync PS  [Ctrl+O] Pipe  [Enter] Accept  [Esc]";
+const FOOTER_RELOAD_FULL: &str = " [↑/↓|Ctrl+N/P] Move  [←/→] Pane  [Type] Filter  [Tab] Append  [Ctrl+U] Clear  [F1] Inspect  [Ctrl+R] Reload  [Ctrl+O] Pipe  [Enter] Accept  [Esc]";
+const FOOTER_PS_MED: &str = " [↑/↓|Ctrl+N/P] Move  [←/→] Pane  [Tab] Append  [F1] Inspect  [Ctrl+R] Sync PS  [Ctrl+O] Pipe  [Enter] Accept  [Esc]";
+const FOOTER_RELOAD_MED: &str = " [↑/↓|Ctrl+N/P] Move  [←/→] Pane  [Tab] Append  [F1] Inspect  [Ctrl+R] Reload  [Ctrl+O] Pipe  [Enter] Accept  [Esc]";
+const FOOTER_SHORT: &str = " [↑/↓] Move  [←/→] Pane  [Tab] Add  [F1] Info  [Enter] Accept  [Esc]";
+const FOOTER_TINY: &str = " [↑/↓] [←/→] [Tab] [Enter] [Esc]";
+
+const FOOTER_PS_FULL_ASCII: &str = " [^/v|Ctrl+N/P] Move  [</>] Pane  [Type] Filter  [Tab] Append  [Ctrl+U] Clear  [F1] Inspect  [Ctrl+R] Sync PS  [Ctrl+O] Pipe  [Enter] Accept  [Esc]";
+const FOOTER_RELOAD_FULL_ASCII: &str = " [^/v|Ctrl+N/P] Move  [</>] Pane  [Type] Filter  [Tab] Append  [Ctrl+U] Clear  [F1] Inspect  [Ctrl+R] Reload  [Ctrl+O] Pipe  [Enter] Accept  [Esc]";
+const FOOTER_PS_MED_ASCII: &str = " [^/v|Ctrl+N/P] Move  [</>] Pane  [Tab] Append  [F1] Inspect  [Ctrl+R] Sync PS  [Ctrl+O] Pipe  [Enter] Accept  [Esc]";
+const FOOTER_RELOAD_MED_ASCII: &str = " [^/v|Ctrl+N/P] Move  [</>] Pane  [Tab] Append  [F1] Inspect  [Ctrl+R] Reload  [Ctrl+O] Pipe  [Enter] Accept  [Esc]";
+const FOOTER_SHORT_ASCII: &str =
+    " [^/v] Move  [</>] Pane  [Tab] Add  [F1] Info  [Enter] Accept  [Esc]";
+const FOOTER_TINY_ASCII: &str = " [^/v] [</>] [Tab] [Enter] [Esc]";
+
+fn footer_hint_for(is_powershell: bool, icons: IconMode, max_width: usize) -> &'static str {
+    match (is_powershell, icons) {
+        (true, IconMode::Unicode) if max_width >= 148 => FOOTER_PS_FULL,
+        (false, IconMode::Unicode) if max_width >= 148 => FOOTER_RELOAD_FULL,
+        (true, IconMode::Ascii) if max_width >= 148 => FOOTER_PS_FULL_ASCII,
+        (false, IconMode::Ascii) if max_width >= 148 => FOOTER_RELOAD_FULL_ASCII,
+        (true, IconMode::Unicode) if max_width >= 116 => FOOTER_PS_MED,
+        (false, IconMode::Unicode) if max_width >= 116 => FOOTER_RELOAD_MED,
+        (true, IconMode::Ascii) if max_width >= 116 => FOOTER_PS_MED_ASCII,
+        (false, IconMode::Ascii) if max_width >= 116 => FOOTER_RELOAD_MED_ASCII,
+        (_, IconMode::Unicode) if max_width >= 72 => FOOTER_SHORT,
+        (_, IconMode::Ascii) if max_width >= 72 => FOOTER_SHORT_ASCII,
+        (_, IconMode::Unicode) => FOOTER_TINY,
+        (_, IconMode::Ascii) => FOOTER_TINY_ASCII,
+    }
+}
 
 pub fn render_frame(st: &RenderState<'_>) -> String {
     render_frame_anchored(st, None)
@@ -1645,6 +1700,25 @@ pub fn render_frame_anchored(st: &RenderState<'_>, anchor_row: Option<usize>) ->
     push_styled_end(&mut sb, palette.border_dim, palette.rst);
     sb.push_str("\x1b[K\r\n");
 
+    let scrollbar_range =
+        if st.inspector_expanded && inspector_total_rows > list_rows && list_rows > 0 {
+            let thumb_len = ((list_rows * list_rows) / inspector_total_rows)
+                .max(1)
+                .min(list_rows);
+            let max_scroll = inspector_total_rows - list_rows;
+            let thumb_start = (inspector_scroll * (list_rows - thumb_len) + max_scroll / 2)
+                .checked_div(max_scroll)
+                .unwrap_or(0);
+            Some(thumb_start..thumb_start + thumb_len)
+        } else {
+            None
+        };
+    let thumb_ch = if borders.is_ascii || icons == IconMode::Ascii {
+        '#'
+    } else {
+        '┃'
+    };
+
     for r in 0..list_rows {
         sb.push_str(palette.border_dim);
         sb.push(borders.vertical);
@@ -1734,9 +1808,15 @@ pub fn render_frame_anchored(st: &RenderState<'_>, anchor_row: Option<usize>) ->
             }
         }
 
-        sb.push_str(palette.border_dim);
-        sb.push(borders.vertical);
-        push_styled_end(&mut sb, palette.border_dim, palette.rst);
+        if scrollbar_range.as_ref().is_some_and(|rg| rg.contains(&r)) {
+            sb.push_str(palette.header_act);
+            sb.push(thumb_ch);
+            push_styled_end(&mut sb, palette.header_act, palette.rst);
+        } else {
+            sb.push_str(palette.border_dim);
+            sb.push(borders.vertical);
+            push_styled_end(&mut sb, palette.border_dim, palette.rst);
+        }
         sb.push_str("\x1b[K\r\n");
     }
 
@@ -1760,7 +1840,6 @@ pub fn render_frame_anchored(st: &RenderState<'_>, anchor_row: Option<usize>) ->
         Pane::Second => " Filter (Pane 2): ",
         Pane::Third => " Filter (Pane 3): ",
     };
-    let active_filter_w = display_width_sanitized(active_filter) + 1; // + cursor_ch
     scratch.clear();
     let _ = write!(
         scratch,
@@ -1769,9 +1848,7 @@ pub fn render_frame_anchored(st: &RenderState<'_>, anchor_row: Option<usize>) ->
         st.panes[1].filter(),
         st.panes[2].filter()
     );
-    if display_width_sanitized(&scratch) <= full_inner
-        || filter_prefix.len() + active_filter_w <= full_inner
-    {
+    if display_width_sanitized(&scratch) <= full_inner {
         push_status_row(
             &mut sb,
             palette.filter,
@@ -1810,12 +1887,7 @@ pub fn render_frame_anchored(st: &RenderState<'_>, anchor_row: Option<usize>) ->
         &mut sanitize_scratch,
     );
 
-    let footer = match (st.dialect.is_powershell(), icons) {
-        (true, IconMode::Unicode) => FOOTER_PS,
-        (false, IconMode::Unicode) => FOOTER_RELOAD,
-        (true, IconMode::Ascii) => FOOTER_PS_ASCII,
-        (false, IconMode::Ascii) => FOOTER_RELOAD_ASCII,
-    };
+    let footer = footer_hint_for(st.dialect.is_powershell(), icons, full_inner);
     push_status_row(
         &mut sb,
         palette.dim,
@@ -3389,7 +3461,8 @@ mod tests {
             None // 24 * 45 / 100 = 10 < 12
         );
 
-        // Valid percentage and row counts resolve and clamp to terminal rows
+        // Valid percentage and row counts strictly below terminal height resolve inline;
+        // row counts >= terminal height fall back to FullAltScreen.
         assert_eq!(
             resolve_inline_height(40, Some(HeightSpec::Percent(45)), 15),
             Some(18)
@@ -3400,7 +3473,11 @@ mod tests {
         );
         assert_eq!(
             resolve_inline_height(18, Some(HeightSpec::Rows(24)), 15),
-            Some(18)
+            None
+        );
+        assert_eq!(
+            resolve_inline_height(18, Some(HeightSpec::Rows(18)), 15),
+            None
         );
         assert_eq!(
             resolve_inline_height(15, Some(HeightSpec::Rows(12)), 15),
@@ -3507,6 +3584,137 @@ mod tests {
                     assert!(plain.contains("Inspector line"));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_responsive_footer_breadcrumb_filter_summary_indent_and_scrollbar() {
+        // 1. Tiered responsive footer fits cleanly across narrow, medium, and wide widths
+        for (width, expected) in [
+            (40usize, "[↑/↓] [←/→] [Tab] [Enter] [Esc]"),
+            (
+                80,
+                "[↑/↓] Move  [←/→] Pane  [Tab] Add  [F1] Info  [Enter] Accept  [Esc]",
+            ),
+            (120, "[Ctrl+R] Reload  [Ctrl+O] Pipe  [Enter] Accept  [Esc]"),
+            (150, "[Type] Filter  [Tab] Append  [Ctrl+U] Clear"),
+        ] {
+            let empty = PaneList::default();
+            let plain = strip_ansi(&render_frame(&RenderState {
+                viewport: Viewport::new(width, 14),
+                active_pane: Pane::First,
+                panes: [&empty, &empty, &empty],
+                command_line: String::new(),
+                active_param_set: None,
+                subcmd_chain: &[],
+                committed_tokens: &[],
+                dialect: ShellDialect::Posix,
+                inspector_expanded: false,
+                inspector_scroll: 0,
+                style: UiStyle::default(),
+            }));
+            assert!(
+                plain.contains(expected),
+                "width={width} missing footer {expected:?}:\n{plain}"
+            );
+            for line in plain.lines() {
+                assert_eq!(UnicodeWidthStr::width(line), width);
+            }
+        }
+
+        // 2. Narrow Pane 2 breadcrumb switches to compact form (`… › leaf`) instead of full prefix
+        let mut bc = String::new();
+        let p1 = Entry::new(
+            "very-long-root-tool",
+            "very-long-root-tool",
+            EntryKind::Cli,
+            "",
+        );
+        write_pane2_breadcrumb_header(
+            &mut bc,
+            Some(&p1),
+            &["subcommand-one".to_string(), "leaf-cmd".to_string()],
+            3,
+            18,
+            IconMode::Unicode,
+        );
+        assert!(bc.contains("… › leaf-cmd"), "unexpected breadcrumb: {bc:?}");
+
+        // 3. Filter summary `[P1: ... | P2: ... | P3: ...]` is omitted when it would be clipped
+        let empty = PaneList::default();
+        let narrow_filter = strip_ansi(&render_frame(&RenderState {
+            viewport: Viewport::new(45, 14),
+            active_pane: Pane::First,
+            panes: [&empty, &empty, &empty],
+            command_line: String::new(),
+            active_param_set: None,
+            subcmd_chain: &[],
+            committed_tokens: &[],
+            dialect: ShellDialect::Posix,
+            inspector_expanded: false,
+            inspector_scroll: 0,
+            style: UiStyle::default(),
+        }));
+        assert!(!narrow_filter.contains("[P1:"));
+
+        // 4. Leading spaces and tabs preserved when wrapping indented descriptions
+        let wrapped = wrap_display_lines("  alpha beta gamma delta\n\tindented line here", 16);
+        assert!(wrapped[0].starts_with("  alpha"), "got {wrapped:?}");
+        assert!(
+            wrapped[1].starts_with("  "),
+            "continuation indent missing: {wrapped:?}"
+        );
+        assert!(
+            wrapped.iter().any(|l| l.starts_with("  indented")),
+            "tab indent missing: {wrapped:?}"
+        );
+
+        // 5. Scrollable Inspector renders right-border scrollbar in Unicode (`┃`) and ASCII (`#`)
+        let long_desc = (1..=30)
+            .map(|i| format!("Line {i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let p1_long = PaneList::new(vec![Entry::new("cmd", "cmd", EntryKind::Cli, long_desc)]);
+        let uni = strip_ansi(&render_frame(&RenderState {
+            viewport: Viewport::new(100, 14),
+            active_pane: Pane::First,
+            panes: [&p1_long, &empty, &empty],
+            command_line: "cmd".to_string(),
+            active_param_set: None,
+            subcmd_chain: &[],
+            committed_tokens: &[],
+            dialect: ShellDialect::Posix,
+            inspector_expanded: true,
+            inspector_scroll: 0,
+            style: UiStyle::default(),
+        }));
+        assert!(
+            uni.contains('┃'),
+            "expected Unicode scrollbar thumb:\n{uni}"
+        );
+        for line in uni.lines() {
+            assert_eq!(UnicodeWidthStr::width(line), 100);
+        }
+        let asc = strip_ansi(&render_frame(&RenderState {
+            viewport: Viewport::new(100, 14),
+            active_pane: Pane::First,
+            panes: [&p1_long, &empty, &empty],
+            command_line: "cmd".to_string(),
+            active_param_set: None,
+            subcmd_chain: &[],
+            committed_tokens: &[],
+            dialect: ShellDialect::Posix,
+            inspector_expanded: true,
+            inspector_scroll: 10,
+            style: UiStyle {
+                theme: ThemePreset::None,
+                icons: IconMode::Ascii,
+                borders: BorderStyle::Ascii,
+            },
+        }));
+        assert!(asc.contains('#'), "expected ASCII scrollbar thumb:\n{asc}");
+        for line in asc.lines() {
+            assert_eq!(UnicodeWidthStr::width(line), 100);
         }
     }
 }
