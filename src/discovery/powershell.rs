@@ -26,7 +26,8 @@ pub(super) const MAX_PS_METADATA_BYTES: u64 = 32 * 1024 * 1024;
 const PS_METADATA_SYNC_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_MAML_HELP_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_MAML_SCAN_FILES: usize = 256;
-const MAX_MAML_SCAN_ENTRIES: usize = 4_096;
+const MAX_MAML_SCAN_ENTRIES_PER_ROOT: usize = 2_048;
+const MAX_MAML_SCAN_ENTRIES_TOTAL: usize = 8_192;
 const MAX_MAML_SCAN_DEPTH: usize = 6;
 const MAX_MAML_DESC_CHARS: usize = 4_096;
 
@@ -320,14 +321,20 @@ $argCompType = 'System.Management.Automation.ArgumentCompletionsAttribute' -as [
 $cmds = Get-Command -CommandType Function, Alias, Cmdlet
 $out = [System.Collections.Generic.List[object]]::new($cmds.Count)
 foreach ($c in $cmds) {
-    if ($c.Name -match '^(__|TabExpansion|Prompt|Clear-Host|more|oss|help)$') { continue }
+    if ($c.Name -match '^(__.*|TabExpansion|Prompt|Clear-Host|more|oss|help)$') { continue }
     $kind = switch ($c.CommandType) {
         'Function' { 'Func' }
         'Alias'    { 'Alias' }
         default    { 'Cmdlet' }
     }
     $target = if ($c.CommandType -eq 'Alias' -and $c.ResolvedCommand) { $c.ResolvedCommand } else { $c }
-    $desc = if ($c.CommandType -eq 'Alias') { "Alias -> $($target.Name)" } elseif ($c.Source) { "Module: $($c.Source)" } else { "PowerShell $kind" }
+    $desc = if ($c.CommandType -eq 'Alias') {
+        if ($c.ResolvedCommand) { "Alias -> $($c.ResolvedCommand.Name)" } else { "Alias" }
+    } elseif ($c.Source) {
+        "Module: $($c.Source)"
+    } else {
+        "PowerShell $kind"
+    }
     $helpFile = if ($target.HelpFile) { [string]$target.HelpFile } else { $null }
     $pList = [System.Collections.Generic.List[object]]::new()
     if ($target.Parameters) {
@@ -335,7 +342,7 @@ foreach ($c in $cmds) {
             $vals = [System.Collections.Generic.List[string]]::new()
             $comps = [System.Collections.Generic.List[string]]::new()
             $rangeStr = $null
-            if ($p.ParameterType.IsEnum) {
+            if ($p.ParameterType -and $p.ParameterType.IsEnum) {
                 foreach ($n in [System.Enum]::GetNames($p.ParameterType)) { $vals.Add($n) }
             }
             foreach ($attr in $p.Attributes) {
@@ -371,7 +378,7 @@ foreach ($c in $cmds) {
             $pEntry = @{
                 name                              = $p.Name
                 aliases                           = @($p.Aliases)
-                type_name                         = ($p.ParameterType.Name -replace '`1$', '')
+                type_name                         = if ($p.ParameterType) { ($p.ParameterType.Name -replace '`\d+$', '') } else { 'Object' }
                 is_switch                         = [bool]$p.SwitchParameter
                 is_common                         = [bool]$commonSet.Contains($p.Name)
                 valid_values                      = $vals
@@ -474,9 +481,15 @@ where
     if (raw_json.len() as u64) > MAX_PS_METADATA_BYTES {
         anyhow::bail!("pwsh metadata export exceeded {MAX_PS_METADATA_BYTES} byte limit");
     }
+    if sync_profile && raw_json.is_empty() {
+        anyhow::bail!("PowerShell profile sync produced an empty metadata file");
+    }
 
     let exports: Vec<PsCommandExport> = serde_json::from_slice(&raw_json)?;
-    let count = exports.len();
+    let count = exports
+        .iter()
+        .filter(|c| is_safe_command_token(c.name.trim()))
+        .count();
     write_secure_file(dest_path, &raw_json)?;
     Ok(count)
 }
@@ -592,22 +605,31 @@ fn is_safe_help_filename(name: &str) -> bool {
         && !name.chars().any(char::is_control)
 }
 
-fn find_ascii_ignore_case(haystack: &str, needle_lower: &str, start: usize) -> Option<usize> {
-    let h = haystack.as_bytes();
-    let n = needle_lower.as_bytes();
-    if n.is_empty() {
-        return Some(start);
-    }
-    if start >= h.len() || h.len() - start < n.len() {
-        return None;
-    }
-    let first = n[0];
-    let max = h.len() - n.len();
-    for i in start..=max {
-        if h[i].to_ascii_lowercase() == first && h[i + 1..i + n.len()].eq_ignore_ascii_case(&n[1..])
-        {
-            return Some(i);
+fn find_tag_end(haystack: &str, start: usize) -> Option<(usize, bool)> {
+    let mut in_single = false;
+    let mut in_double = false;
+    for (rel, ch) in haystack[start..].char_indices() {
+        match ch {
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
+            '>' if !in_single && !in_double => {
+                let gt_abs = start + rel;
+                let is_self_closing = haystack[start..gt_abs].trim_end().ends_with('/');
+                return Some((gt_abs, is_self_closing));
+            }
+            _ => {}
         }
+    }
+    None
+}
+
+fn skip_xml_non_tag(haystack: &str, pos: usize) -> Option<usize> {
+    let tail = &haystack[pos..];
+    if let Some(after) = tail.strip_prefix("<!--") {
+        return Some(pos + 4 + after.find("-->").map_or(after.len(), |i| i + 3));
+    }
+    if let Some(after) = tail.strip_prefix("<![CDATA[") {
+        return Some(pos + 9 + after.find("]]>").map_or(after.len(), |i| i + 3));
     }
     None
 }
@@ -615,16 +637,22 @@ fn find_ascii_ignore_case(haystack: &str, needle_lower: &str, start: usize) -> O
 fn find_tag_open(haystack: &str, tag_lower: &str, start: usize) -> Option<(usize, usize, bool)> {
     let pattern = format!("<{tag_lower}");
     let mut pos = start;
-    while let Some(idx) = find_ascii_ignore_case(haystack, &pattern, pos) {
-        let after = idx + pattern.len();
-        let next_b = haystack.as_bytes().get(after).copied();
-        if next_b.is_some_and(|b| b == b'>' || b == b'/' || b.is_ascii_whitespace()) {
-            let gt_rel = haystack[after..].find('>')?;
-            let gt_abs = after + gt_rel;
-            let is_self_closing = haystack[after..gt_abs].trim_end().ends_with('/');
-            return Some((idx, gt_abs + 1, is_self_closing));
+    while pos < haystack.len() {
+        let lt_rel = haystack[pos..].find('<')?;
+        let lt = pos + lt_rel;
+        if let Some(skipped_end) = skip_xml_non_tag(haystack, lt) {
+            pos = skipped_end;
+            continue;
         }
-        pos = after;
+        let after = lt + pattern.len();
+        if after <= haystack.len() && haystack[lt..after].eq_ignore_ascii_case(&pattern) {
+            let next_b = haystack.as_bytes().get(after).copied();
+            if next_b.is_some_and(|b| b == b'>' || b == b'/' || b.is_ascii_whitespace()) {
+                let (gt_abs, is_self_closing) = find_tag_end(haystack, after)?;
+                return Some((lt, gt_abs + 1, is_self_closing));
+            }
+        }
+        pos = lt + 1;
     }
     None
 }
@@ -638,10 +666,56 @@ fn next_tag_block<'a>(
     if is_self_closing {
         return Some((open_start, "", body_start));
     }
-    let close_pat = format!("</{tag_lower}>");
-    let close_idx = find_ascii_ignore_case(haystack, &close_pat, body_start)?;
-    let body = &haystack[body_start..close_idx];
-    Some((open_start, body, close_idx + close_pat.len()))
+    let open_pat = format!("<{tag_lower}");
+    let close_pat = format!("</{tag_lower}");
+    let mut depth = 1usize;
+    let mut pos = body_start;
+    while pos < haystack.len() {
+        let lt_rel = haystack[pos..].find('<')?;
+        let lt = pos + lt_rel;
+        if let Some(skipped_end) = skip_xml_non_tag(haystack, lt) {
+            pos = skipped_end;
+            continue;
+        }
+        if lt + close_pat.len() <= haystack.len()
+            && haystack[lt..lt + close_pat.len()].eq_ignore_ascii_case(&close_pat)
+        {
+            let after = lt + close_pat.len();
+            if let Some(next_b) = haystack.as_bytes().get(after).copied() {
+                if next_b == b'>' || next_b.is_ascii_whitespace() {
+                    if let Some(gt_rel) = haystack[after..].find('>') {
+                        depth -= 1;
+                        let close_end = after + gt_rel + 1;
+                        if depth == 0 {
+                            return Some((open_start, &haystack[body_start..lt], close_end));
+                        }
+                        pos = close_end;
+                        continue;
+                    }
+                }
+            }
+        }
+        if lt + open_pat.len() <= haystack.len()
+            && haystack[lt..lt + open_pat.len()].eq_ignore_ascii_case(&open_pat)
+        {
+            let after = lt + open_pat.len();
+            if haystack
+                .as_bytes()
+                .get(after)
+                .is_some_and(|&b| b == b'>' || b == b'/' || b.is_ascii_whitespace())
+            {
+                if let Some((gt_abs, self_closing)) = find_tag_end(haystack, after) {
+                    if !self_closing {
+                        depth += 1;
+                    }
+                    pos = gt_abs + 1;
+                    continue;
+                }
+            }
+        }
+        pos = lt + 1;
+    }
+    None
 }
 
 fn decode_xml_entities_and_strip_tags(raw: &str, out: &mut String) {
@@ -653,12 +727,15 @@ fn decode_xml_entities_and_strip_tags(raw: &str, out: &mut String) {
                 rest = &cdata_rest[end + 3..];
                 continue;
             }
+            out.push_str(cdata_rest);
+            break;
         }
         if let Some(comment_rest) = rest.strip_prefix("<!--") {
             if let Some(end) = comment_rest.find("-->") {
                 rest = &comment_rest[end + 3..];
                 continue;
             }
+            break;
         }
         let mut next_special = None;
         for (i, b) in rest.bytes().enumerate() {
@@ -676,14 +753,24 @@ fn decode_xml_entities_and_strip_tags(raw: &str, out: &mut String) {
         }
         if ch == b'<' {
             let tail = &rest[idx + 1..];
-            if let Some(gt) = tail.find('>') {
-                rest = &tail[gt + 1..];
+            if let Some((gt_abs, _)) = find_tag_end(rest, idx + 1) {
+                let tag_inner = rest[idx + 1..gt_abs].trim();
+                let tag_name = tag_inner
+                    .trim_start_matches('/')
+                    .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                    .next()
+                    .unwrap_or("");
+                if tag_name.eq_ignore_ascii_case("br") || tag_name.eq_ignore_ascii_case("maml:br") {
+                    out.push(' ');
+                }
+                rest = &rest[gt_abs + 1..];
             } else {
-                break;
+                out.push('<');
+                rest = tail;
             }
         } else {
             let tail = &rest[idx + 1..];
-            if let Some(semi) = tail.find(';').filter(|&s| s <= 12) {
+            if let Some(semi) = tail.find(';').filter(|&s| s <= 24) {
                 let entity = &tail[..semi];
                 let decoded = match entity {
                     "lt" => Some('<'),
@@ -823,15 +910,11 @@ pub(crate) fn parse_maml_help_xml(xml: &str) -> HashMap<String, PsCmdHelp> {
         // Top-level `<maml:description>` appears immediately after `<command:details>` and before
         // `<command:syntax>` / `<command:parameters>` / `<command:examples>`.
         let after_details = &cmd_body[details_end..];
-        let section_end = [
-            "<command:syntax",
-            "<command:parameters",
-            "<command:examples",
-        ]
-        .iter()
-        .filter_map(|tag| find_ascii_ignore_case(after_details, tag, 0))
-        .min()
-        .unwrap_or(after_details.len());
+        let section_end = ["command:syntax", "command:parameters", "command:examples"]
+            .iter()
+            .filter_map(|tag| find_tag_open(after_details, tag, 0).map(|(idx, _, _)| idx))
+            .min()
+            .unwrap_or(after_details.len());
         let description = next_tag_block(&after_details[..section_end], "maml:description", 0)
             .map(|(_, d, _)| extract_maml_description_text(d, true))
             .unwrap_or_default();
@@ -844,14 +927,12 @@ pub(crate) fn parse_maml_help_xml(xml: &str) -> HashMap<String, PsCmdHelp> {
             parse_maml_parameters_into(syntax_body, &mut params);
         }
 
-        out.insert(
-            cmd_name.to_ascii_lowercase(),
-            PsCmdHelp {
+        out.entry(cmd_name.to_ascii_lowercase())
+            .or_insert(PsCmdHelp {
                 synopsis,
                 description,
                 params,
-            },
-        );
+            });
     }
 
     out
@@ -879,7 +960,8 @@ pub(crate) fn collect_ps_help_roots() -> Vec<PathBuf> {
         push_dir(ps_home);
     }
     if let Some(ps_exe) = resolve_powershell_executable() {
-        if let Some(parent) = ps_exe.parent() {
+        let resolved_exe = fs::canonicalize(&ps_exe).unwrap_or(ps_exe);
+        if let Some(parent) = resolved_exe.parent() {
             push_dir(parent.to_path_buf());
         }
     }
@@ -924,11 +1006,12 @@ fn collect_maml_files_bounded(
     depth: usize,
     target_filename_lower: Option<&str>,
     visited_entries: &mut usize,
+    max_entries: usize,
     seen_dirs: &mut HashSet<PathBuf>,
     out: &mut Vec<PathBuf>,
 ) {
     if depth > MAX_MAML_SCAN_DEPTH
-        || *visited_entries >= MAX_MAML_SCAN_ENTRIES
+        || *visited_entries >= max_entries
         || out.len() >= MAX_MAML_SCAN_FILES
     {
         return;
@@ -944,20 +1027,17 @@ fn collect_maml_files_bounded(
     };
     let mut subdirs = Vec::new();
     for entry in entries.flatten() {
-        if *visited_entries >= MAX_MAML_SCAN_ENTRIES || out.len() >= MAX_MAML_SCAN_FILES {
+        if *visited_entries >= max_entries || out.len() >= MAX_MAML_SCAN_FILES {
             break;
         }
         *visited_entries += 1;
         let path = entry.path();
-        let Ok(sym_meta) = fs::symlink_metadata(&path) else {
+        let Ok(meta) = fs::metadata(&path) else {
             continue;
         };
-        if sym_meta.file_type().is_symlink() {
-            continue;
-        }
-        if sym_meta.is_dir() {
+        if meta.is_dir() {
             subdirs.push(path);
-        } else if sym_meta.is_file() {
+        } else if meta.is_file() {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
@@ -975,7 +1055,7 @@ fn collect_maml_files_bounded(
         }
     }
     for sub in subdirs {
-        if *visited_entries >= MAX_MAML_SCAN_ENTRIES || out.len() >= MAX_MAML_SCAN_FILES {
+        if *visited_entries >= max_entries || out.len() >= MAX_MAML_SCAN_FILES {
             break;
         }
         collect_maml_files_bounded(
@@ -983,6 +1063,7 @@ fn collect_maml_files_bounded(
             depth + 1,
             target_filename_lower,
             visited_entries,
+            max_entries,
             seen_dirs,
             out,
         );
@@ -1018,20 +1099,27 @@ pub(crate) fn lookup_ps_maml_help_in_dirs_cached(
         .map(str::to_ascii_lowercase);
 
     let mut extra_entries = Vec::new();
-    let mut visited_entries = 0usize;
+    let mut total_visited = 0usize;
     let mut seen_dirs = HashSet::new();
 
     if let Some(ref hf_lower) = safe_hf_lower {
         let mut targeted = Vec::new();
         for root in roots {
+            if total_visited >= MAX_MAML_SCAN_ENTRIES_TOTAL {
+                break;
+            }
+            let remaining = MAX_MAML_SCAN_ENTRIES_TOTAL - total_visited;
+            let mut root_visited = 0usize;
             collect_maml_files_bounded(
                 root,
                 0,
                 Some(hf_lower.as_str()),
-                &mut visited_entries,
+                &mut root_visited,
+                MAX_MAML_SCAN_ENTRIES_PER_ROOT.min(remaining),
                 &mut seen_dirs,
                 &mut targeted,
             );
+            total_visited += root_visited;
             if let Some(path) = targeted.pop() {
                 let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
                 if parsed_files.insert(canon) {
@@ -1051,18 +1139,25 @@ pub(crate) fn lookup_ps_maml_help_in_dirs_cached(
         return (None, extra_entries);
     }
 
-    visited_entries = 0;
+    total_visited = 0;
     seen_dirs.clear();
     let mut candidates = Vec::new();
     for root in roots {
+        if total_visited >= MAX_MAML_SCAN_ENTRIES_TOTAL {
+            break;
+        }
+        let remaining = MAX_MAML_SCAN_ENTRIES_TOTAL - total_visited;
+        let mut root_visited = 0usize;
         collect_maml_files_bounded(
             root,
             0,
             None,
-            &mut visited_entries,
+            &mut root_visited,
+            MAX_MAML_SCAN_ENTRIES_PER_ROOT.min(remaining),
             &mut seen_dirs,
             &mut candidates,
         );
+        total_visited += root_visited;
     }
     for path in candidates {
         let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
@@ -1097,20 +1192,27 @@ pub(crate) fn lookup_ps_maml_help_in_dirs(
         .filter(|hf| is_safe_help_filename(hf))
         .map(str::to_ascii_lowercase);
 
-    let mut visited_entries = 0usize;
+    let mut total_visited = 0usize;
     let mut seen_dirs = HashSet::new();
 
     if let Some(ref hf_lower) = safe_hf_lower {
         let mut targeted = Vec::new();
         for root in roots {
+            if total_visited >= MAX_MAML_SCAN_ENTRIES_TOTAL {
+                break;
+            }
+            let remaining = MAX_MAML_SCAN_ENTRIES_TOTAL - total_visited;
+            let mut root_visited = 0usize;
             collect_maml_files_bounded(
                 root,
                 0,
                 Some(hf_lower.as_str()),
-                &mut visited_entries,
+                &mut root_visited,
+                MAX_MAML_SCAN_ENTRIES_PER_ROOT.min(remaining),
                 &mut seen_dirs,
                 &mut targeted,
             );
+            total_visited += root_visited;
             if let Some(path) = targeted.pop() {
                 if let Some(mut map) = load_ps_maml_file_map(&path) {
                     if let Some(help) = map.remove(&key) {
@@ -1121,18 +1223,25 @@ pub(crate) fn lookup_ps_maml_help_in_dirs(
         }
     }
 
-    visited_entries = 0;
+    total_visited = 0;
     seen_dirs.clear();
     let mut candidates = Vec::new();
     for root in roots {
+        if total_visited >= MAX_MAML_SCAN_ENTRIES_TOTAL {
+            break;
+        }
+        let remaining = MAX_MAML_SCAN_ENTRIES_TOTAL - total_visited;
+        let mut root_visited = 0usize;
         collect_maml_files_bounded(
             root,
             0,
             None,
-            &mut visited_entries,
+            &mut root_visited,
+            MAX_MAML_SCAN_ENTRIES_PER_ROOT.min(remaining),
             &mut seen_dirs,
             &mut candidates,
         );
+        total_visited += root_visited;
     }
     for path in candidates {
         if let Some(mut map) = load_ps_maml_file_map(&path) {
@@ -1156,6 +1265,23 @@ fn split_type_prefix(desc: &str) -> Option<(&str, &str)> {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
                     let end = idx + ch.len_utf8();
+                    let inner = &desc[1..idx];
+                    if !inner
+                        .as_bytes()
+                        .first()
+                        .is_some_and(u8::is_ascii_alphabetic)
+                        || inner.chars().any(char::is_whitespace)
+                    {
+                        return None;
+                    }
+                    // Reject single-word prose tags like `[Deprecated]` or `[Note]` while keeping
+                    // PowerShell CLR type names (including generics, arrays, and dotted namespaces).
+                    if matches!(
+                        inner.to_ascii_lowercase().as_str(),
+                        "deprecated" | "note" | "warning" | "info" | "beta" | "experimental"
+                    ) {
+                        return None;
+                    }
                     return Some((&desc[..end], desc[end..].trim_start()));
                 }
             }
@@ -1166,7 +1292,7 @@ fn split_type_prefix(desc: &str) -> Option<(&str, &str)> {
 }
 
 fn extract_format_param_hints(rest: &str) -> Option<&str> {
-    if !rest.starts_with("Parameter ") || !rest.ends_with(')') {
+    if !rest.ends_with(')') {
         return None;
     }
     let open = rest.rfind(" (")?;
@@ -1199,8 +1325,16 @@ pub(crate) fn apply_ps_help_to_entry(entry: &mut Entry, help: &PsCmdHelp) {
         let Some(param_name) = child.text.strip_prefix('-') else {
             continue;
         };
-        let key = param_name.to_ascii_lowercase();
-        let Some(doc) = help.params.get(&key) else {
+        let doc = help
+            .params
+            .get(&param_name.to_ascii_lowercase())
+            .or_else(|| {
+                child.aliases.iter().find_map(|alias| {
+                    let clean = alias.trim_start_matches('-').to_ascii_lowercase();
+                    help.params.get(&clean)
+                })
+            });
+        let Some(doc) = doc else {
             continue;
         };
         let doc_trimmed = doc.trim();
@@ -1238,9 +1372,25 @@ struct GetHelpJson {
 }
 
 pub(crate) fn parse_get_help_json(raw: &str) -> Option<PsCmdHelp> {
-    let trimmed = raw.trim();
-    let start = trimmed.find('{')?;
-    let parsed: GetHelpJson = serde_json::from_str(&trimmed[start..]).ok()?;
+    let cleaned = strip_help_text_escapes(raw);
+    let trimmed = cleaned.trim();
+    let mut parsed: Option<GetHelpJson> = None;
+    let mut search = 0usize;
+    while let Some(rel) = trimmed[search..].find('{') {
+        let start = search + rel;
+        let mut de = serde_json::Deserializer::from_str(&trimmed[start..]);
+        if let Ok(candidate) = GetHelpJson::deserialize(&mut de) {
+            if !candidate.synopsis.is_empty()
+                || !candidate.description.is_empty()
+                || !candidate.params.is_empty()
+            {
+                parsed = Some(candidate);
+                break;
+            }
+        }
+        search = start + 1;
+    }
+    let parsed = parsed?;
     let synopsis = sanitize_single_line(parsed.synopsis.trim()).into_owned();
     let description = sanitize_multiline_desc(parsed.description.trim()).into_owned();
     let mut params = HashMap::new();
@@ -1767,5 +1917,64 @@ mod tests {
             "timeout took too long: {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn test_maml_comments_cdata_quoted_attr_br_idempotent_apply_and_banner_json() {
+        let xml = r#"
+<helpItems>
+  <command:command>
+    <command:details>
+      <command:name>Get-Demo</command:name>
+      <maml:description><maml:para><![CDATA[First <tag>]]><!-- <command:examples> --><maml:br/>line</maml:para></maml:description>
+    </command:details>
+    <maml:description><maml:para attr="a>b">Detailed docs</maml:para></maml:description>
+    <command:examplesRef/>
+  </command:command>
+  <command:command>
+    <command:details><command:name>Get-Demo</command:name></command:details>
+    <maml:description><maml:para>Duplicate ignored</maml:para></maml:description>
+  </command:command>
+</helpItems>"#;
+        let map = parse_maml_help_xml(xml);
+        let help = map.get("get-demo").expect("get-demo");
+        assert!(help.synopsis.contains("First <tag> line"));
+        assert!(help.description.contains("Detailed docs"));
+
+        let mut entry = Entry::new("Get-Demo", "Get-Demo", EntryKind::Cmdlet, "");
+        let p = Entry::new(
+            "-Name",
+            "-Name (-N)",
+            EntryKind::Param,
+            "[String[]] Parameter -Name (Required, Pos: 0)",
+        )
+        .with_aliases(vec!["N".to_string()]);
+        entry.children.push(p);
+        entry.children.push(Entry::new(
+            "-Old",
+            "-Old",
+            EntryKind::Flag,
+            "[Deprecated] Old flag",
+        ));
+
+        let help_obj = PsCmdHelp {
+            synopsis: "Demo".to_string(),
+            description: String::new(),
+            params: HashMap::from([
+                ("n".to_string(), "Target name".to_string()),
+                ("old".to_string(), "Replaced".to_string()),
+            ]),
+        };
+        apply_ps_help_to_entry(&mut entry, &help_obj);
+        apply_ps_help_to_entry(&mut entry, &help_obj);
+        assert_eq!(
+            entry.children[0].desc,
+            "[String[]] Target name (Required, Pos: 0)"
+        );
+        assert_eq!(entry.children[1].desc, "Replaced");
+
+        let noisy = "WARNING: {note}\n\x1b[33m{\"synopsis\":\"Hi\",\"description\":\"\",\"params\":[]}\x1b[0m trailing";
+        let parsed = parse_get_help_json(noisy).expect("banner-prefixed json");
+        assert_eq!(parsed.synopsis, "Hi");
     }
 }
