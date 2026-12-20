@@ -752,10 +752,149 @@ fn cli_doctor_human_and_json_report_diagnostics_read_only() {
         &["doctor", "extra"][..],
         &["--doctor", "--warm"][..],
         &["--doctor=true"][..],
+        &["--strict"][..],
+        &["--strict=1", "doctor"][..],
     ] {
         let out = run_isolated(&ws, bad);
         assert!(!out.status.success(), "{bad:?} must fail");
         assert!(out.stdout.is_empty());
         assert!(!out.stderr.is_empty());
     }
+}
+
+#[test]
+fn cli_init_height_guards_utf8_cursor_and_idempotent_nu() {
+    let ws = TempWorkspace::new("init_ext");
+
+    // Fish 4.x guard for F2 and Shift+Tab, omitted for Alt+m
+    let fish_f2 = String::from_utf8(run_isolated(&ws, &["init", "fish", "--bind", "F2"]).stdout)
+        .expect("utf8");
+    assert!(fish_f2.contains("string split . $version"));
+    assert!(fish_f2.contains("bind f2 _zpane_fish"));
+    assert!(fish_f2.contains("bind -k f2 _zpane_fish"));
+
+    let fish_btab =
+        String::from_utf8(run_isolated(&ws, &["init", "fish", "--bind", "Shift+Tab"]).stdout)
+            .expect("utf8");
+    assert!(fish_btab.contains("string split . $version"));
+    assert!(fish_btab.contains("bind shift-tab _zpane_fish"));
+    assert!(fish_btab.contains("bind -k btab _zpane_fish"));
+
+    let fish_alt_m =
+        String::from_utf8(run_isolated(&ws, &["init", "fish", "--bind", "Alt+m"]).stdout)
+            .expect("utf8");
+    assert!(!fish_alt_m.contains("string split . $version"));
+
+    // PowerShell UTF-16 surrogate loop and --height propagation in both branches
+    let pwsh_h = String::from_utf8(run_isolated(&ws, &["init", "pwsh", "--height", "45%"]).stdout)
+        .expect("utf8");
+    assert!(pwsh_h.contains("IsHighSurrogate"));
+    assert_eq!(pwsh_h.matches("--height 45%").count(), 2);
+
+    // Nushell --end, idempotent replacement, and --height 18
+    let nu_h = String::from_utf8(run_isolated(&ws, &["init", "nu", "--height", "18"]).stdout)
+        .expect("utf8");
+    assert!(nu_h.contains("commandline set-cursor --end"));
+    assert!(nu_h.contains("where name != \"zpane_widget\""));
+    assert!(nu_h.contains("--height \"18\""));
+
+    // Bash UTF-8 cursor conversion, RETURN-only trap, and --height 45%
+    let bash_h = String::from_utf8(run_isolated(&ws, &["init", "bash", "--height", "45%"]).stdout)
+        .expect("utf8");
+    assert!(bash_h.contains("trap 'rm -f -- \"$tmp\"; trap - RETURN' RETURN"));
+    assert!(!bash_h.contains("INT TERM"));
+    assert!(bash_h.contains("dd bs=1 count=\"$cursor\""));
+    assert!(bash_h.contains("--height 45%"));
+
+    // Leading flags before `init` subcommand work cleanly
+    for argv in [
+        &["--no-bind", "init", "zsh"][..],
+        &["--height", "45%", "init", "bash"][..],
+    ] {
+        let out = run_isolated(&ws, argv);
+        assert!(out.status.success(), "{argv:?} failed: {out:?}");
+        assert!(out.stderr.is_empty());
+    }
+
+    // Duplicate --bind, ANSI in --width/--height errors, and interactive flags on standalone modes
+    for bad in [
+        &["init", "zsh", "--bind", "Ctrl+g", "--bind", "Alt+m"][..],
+        &["--bind", "Ctrl+g", "--init", "zsh", "--bind", "Alt+m"][..],
+        &["doctor", "--width", "80"][..],
+        &["doctor", "--height", "18"][..],
+        &["doctor", "--initial", "git"][..],
+        &["init", "bash", "--out-file", "/tmp/x"][..],
+        &["--clear-cache", "--cursor", "0"][..],
+        &["inspect", "git", "--width", "80"][..],
+        &["--clear-cache", "--git-branch", "main"][..],
+    ] {
+        let out = run_isolated(&ws, bad);
+        assert!(!out.status.success(), "{bad:?} must fail");
+        assert!(out.stdout.is_empty());
+        assert!(!out.stderr.is_empty());
+    }
+
+    for hostile_dim in [
+        &["--width", "bad\x1b[31m\u{202e}"][..],
+        &["--height", "bad\x1b[31m\u{202e}"][..],
+    ] {
+        let out = run_isolated(&ws, hostile_dim);
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains('\x1b') && !stderr.contains('\u{202e}'));
+    }
+}
+
+#[test]
+fn cli_doctor_strict_exits_zero_when_healthy_and_one_on_errors_with_valid_json() {
+    let ws = TempWorkspace::new("doctor_strict");
+    let uncreated_cfg = ws.path().join("missing.toml");
+
+    let run_with_cfg = |args: &[&str], cfg_path: &Path| -> Output {
+        isolated_cmd(&ws)
+            .env("ZPANE_CONFIG", cfg_path)
+            .env("ZPANE_SHELL", "posix")
+            .args(args)
+            .output()
+            .expect("run zpane doctor --strict")
+    };
+
+    // Healthy (missing config & caches) -> exit 0
+    let ok = run_with_cfg(&["doctor", "--json", "--strict"], &uncreated_cfg);
+    assert!(ok.status.success(), "healthy strict failed: {ok:?}");
+    assert!(ok.stderr.is_empty());
+    let ok_json: Value = serde_json::from_slice(&ok.stdout).expect("valid json");
+    assert_eq!(ok_json["config"]["status"], "missing");
+
+    // Corrupt UTF-8 config -> exit 1 with valid JSON on stdout and empty stderr
+    let bad_cfg = ws.path().join("bad_utf8.toml");
+    fs::write(&bad_cfg, [0xffu8, 0xfe, 0x00]).expect("write corrupt config");
+    let bad = run_with_cfg(&["doctor", "--json", "--strict"], &bad_cfg);
+    assert_eq!(bad.status.code(), Some(1), "expected exit 1: {bad:?}");
+    assert!(bad.stderr.is_empty());
+    let bad_json: Value = serde_json::from_slice(&bad.stdout).expect("valid json on exit 1");
+    assert_eq!(bad_json["config"]["status"], "error");
+
+    // Invalid JSON cache -> exit 1
+    let cache = ws.cache_root();
+    fs::create_dir_all(&cache).expect("create cache");
+    fs::write(cache.join("cli_cache_posix.json"), b"{broken").expect("write bad cache");
+    let bad_cache = run_with_cfg(&["doctor", "--strict"], &uncreated_cfg);
+    assert_eq!(bad_cache.status.code(), Some(1));
+    assert!(bad_cache.stderr.is_empty());
+    assert!(String::from_utf8_lossy(&bad_cache.stdout).contains("cli_cache_posix.json: invalid"));
+    let _ = fs::remove_file(cache.join("cli_cache_posix.json"));
+
+    // Invalid spec file -> exit 1
+    let specs = ws.specs_dir();
+    fs::create_dir_all(&specs).expect("create specs");
+    fs::write(specs.join("broken.json"), b"{not-json").expect("write bad spec");
+    let bad_spec = run_with_cfg(&["doctor", "--json", "--strict"], &uncreated_cfg);
+    assert_eq!(bad_spec.status.code(), Some(1));
+    assert!(bad_spec.stderr.is_empty());
+    let spec_json: Value = serde_json::from_slice(&bad_spec.stdout).expect("valid json");
+    assert!(!spec_json["specs"]["invalid_files"]
+        .as_array()
+        .unwrap()
+        .is_empty());
 }

@@ -6,6 +6,7 @@ use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use zpane::discovery::{
     clear_disk_cache, collect_doctor_report, detect_runtime_context, format_doctor_human,
@@ -288,21 +289,72 @@ impl TerminalIo for ConOut {
     }
 }
 
+static PANIC_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
+static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TERMINAL_ALT_SCREEN: AtomicBool = AtomicBool::new(true);
+static TERMINAL_ANCHOR_ROW: AtomicUsize = AtomicUsize::new(0);
+
+fn install_terminal_panic_hook() {
+    if PANIC_HOOK_INSTALLED
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
+            if let Ok(mut con) = ConOut::open() {
+                if TERMINAL_ALT_SCREEN.load(Ordering::SeqCst) {
+                    con.write_raw("\x1b[?25h\x1b[?1049l");
+                } else {
+                    let anchor = TERMINAL_ANCHOR_ROW.load(Ordering::SeqCst);
+                    con.write_raw(&ui::inline_cleanup_sequence(anchor.max(1)));
+                }
+            }
+            let _ = disable_raw_mode();
+        }
+        prev_hook(info);
+    }));
+}
+
 struct TerminalGuard<T: TerminalIo = ConOut> {
     io: T,
     mode: ui::DisplayMode,
     saved_inline_anchor: Option<usize>,
     last_frame: String,
+    real_tty: bool,
 }
 
 impl TerminalGuard<ConOut> {
     fn enter(term_rows: usize, requested_inline_rows: Option<usize>) -> io::Result<Self> {
+        install_terminal_panic_hook();
         let conout = ConOut::open()?;
-        Self::enter_with(conout, term_rows, requested_inline_rows)
+        let mut guard = Self::enter_with(conout, term_rows, requested_inline_rows)?;
+        guard.real_tty = true;
+        guard.sync_panic_state();
+        Ok(guard)
     }
 }
 
 impl<T: TerminalIo> TerminalGuard<T> {
+    fn sync_panic_state(&self) {
+        if !self.real_tty {
+            return;
+        }
+        match self.mode {
+            ui::DisplayMode::FullAltScreen => {
+                TERMINAL_ALT_SCREEN.store(true, Ordering::SeqCst);
+                TERMINAL_ANCHOR_ROW.store(0, Ordering::SeqCst);
+            }
+            ui::DisplayMode::Inline { anchor_row, .. } => {
+                TERMINAL_ALT_SCREEN.store(false, Ordering::SeqCst);
+                TERMINAL_ANCHOR_ROW.store(anchor_row, Ordering::SeqCst);
+            }
+        }
+        TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
+    }
+
     fn enter_with(
         mut io: T,
         term_rows: usize,
@@ -334,6 +386,7 @@ impl<T: TerminalIo> TerminalGuard<T> {
             mode,
             saved_inline_anchor,
             last_frame: String::new(),
+            real_tty: false,
         })
     }
 
@@ -430,6 +483,7 @@ impl<T: TerminalIo> TerminalGuard<T> {
             }
             (ui::DisplayMode::FullAltScreen, None) => {}
         }
+        self.sync_panic_state();
         self.mode
     }
 
@@ -445,6 +499,9 @@ impl<T: TerminalIo> TerminalGuard<T> {
 
 impl<T: TerminalIo> Drop for TerminalGuard<T> {
     fn drop(&mut self) {
+        if self.real_tty {
+            TERMINAL_ACTIVE.store(false, Ordering::SeqCst);
+        }
         match self.mode {
             ui::DisplayMode::FullAltScreen => {
                 self.io.write_raw("\x1b[?25h\x1b[?1049l");
@@ -461,9 +518,9 @@ const HELP_TEXT: &str = "\
 zpane - 3-pane Miller column command, parameter & variable explorer
 
 Usage: zpane [OPTIONS] [--] [INITIAL_TOKENS]...
-       zpane init <pwsh|zsh|bash|fish|nu> [--bind <CHORD> | --no-bind]
+       zpane init <pwsh|zsh|bash|fish|nu> [--bind <CHORD> | --no-bind] [--height <ROWS|PCT>]
        zpane inspect [--json] <CMD>...
-       zpane doctor [--json]
+       zpane doctor [--json] [--strict]
 
 Options:
       --initial <TEXT>       Seed the command builder with an existing command buffer
@@ -480,6 +537,7 @@ Options:
       --no-bind              Define the shell init widget/helper without registering a keybinding
       --inspect <CMD>        Inspect a command or subcommand chain non-interactively and exit
       --doctor               Print read-only environment, config, cache, spec & provider diagnostics and exit
+      --strict               Exit non-zero from `doctor` when config, cache, or spec errors are found
       --json                 Emit machine-readable JSON for non-interactive commands
       --sync-ps              Sync PowerShell cmdlet & parameter metadata (pwsh or powershell.exe) and exit
       --warm                 Sync PowerShell metadata (if available) + pre-warm CLI help cache and exit
@@ -805,8 +863,8 @@ impl InitKeyChord {
         }
     }
 
-    fn to_fish_bind(self) -> String {
-        match self.key {
+    fn render_fish_bind(self, func_name: &str) -> String {
+        let seq = match self.key {
             InitKey::Letter(c) => match (self.ctrl, self.alt, self.shift) {
                 (true, true, _) => format!("\\e\\c{c}"),
                 (true, false, _) => format!("\\c{c}"),
@@ -822,29 +880,25 @@ impl InitKeyChord {
                     "\\e' '".to_string()
                 }
             }
+            InitKey::Tab if self.shift => {
+                return format!(
+                    "if test (string split . $version)[1] -ge 4\n    bind shift-tab {func_name}\nelse\n    bind -k btab {func_name}\nend\n"
+                );
+            }
             InitKey::Tab => {
-                if self.shift {
-                    "-k btab".to_string()
-                } else if self.alt {
+                if self.alt {
                     "\\e\\t".to_string()
                 } else {
                     "\\t".to_string()
                 }
             }
-            InitKey::F(n) => format!("-k f{n}"),
-        }
-    }
-
-    fn render_fish_bind(self, func_name: &str) -> String {
-        match self.key {
-            InitKey::Tab if self.shift => format!(
-                "if test (string split . $version)[1] -ge 4\n    bind shift-tab {func_name}\nelse\n    bind -k btab {func_name}\nend\n"
-            ),
-            InitKey::F(n) => format!(
-                "if test (string split . $version)[1] -ge 4\n    bind f{n} {func_name}\nelse\n    bind -k f{n} {func_name}\nend\n"
-            ),
-            _ => format!("bind {} {func_name}\n", self.to_fish_bind()),
-        }
+            InitKey::F(n) => {
+                return format!(
+                    "if test (string split . $version)[1] -ge 4\n    bind f{n} {func_name}\nelse\n    bind -k f{n} {func_name}\nend\n"
+                );
+            }
+        };
+        format!("bind {seq} {func_name}\n")
     }
 
     fn to_nu_binding(self) -> (&'static str, String) {
@@ -873,88 +927,100 @@ impl InitKeyChord {
     }
 }
 
-fn render_shell_init(target: ShellInitTarget, bind_mode: InitBindMode) -> String {
+fn render_shell_init(
+    target: ShellInitTarget,
+    bind_mode: InitBindMode,
+    height: Option<HeightSpec>,
+) -> String {
+    let height_arg = match height {
+        Some(h) => format!(" --height {h}"),
+        None => String::new(),
+    };
+    let nu_height_arg = match height {
+        Some(h) => format!(" --height \"{h}\""),
+        None => String::new(),
+    };
     match target {
         ShellInitTarget::Pwsh => {
-            let mut out = String::from(
-                r#"function Invoke-ZpaneWidget {
+            let mut out = format!(
+                r#"function Invoke-ZpaneWidget {{
     $line = $null
     $cursor = $null
     [Microsoft.PowerShell.PSConsoleReadLine]::GetBufferState([ref]$line, [ref]$cursor)
-    if ($null -eq $line) { $line = '' }
-    if ($null -eq $cursor -or $cursor -lt 0) { $cursor = $line.Length }
+    if ($null -eq $line) {{ $line = '' }}
+    if ($null -eq $cursor -or $cursor -lt 0) {{ $cursor = $line.Length }}
     $clampedCursor = [Math]::Min($cursor, $line.Length)
     $cursor = $clampedCursor
-    for ($i = 0; $i -lt $clampedCursor; $i++) {
-        if ([char]::IsHighSurrogate($line[$i]) -and ($i + 1) -lt $clampedCursor -and [char]::IsLowSurrogate($line[$i + 1])) {
+    for ($i = 0; $i -lt $clampedCursor; $i++) {{
+        if ([char]::IsHighSurrogate($line[$i]) -and ($i + 1) -lt $clampedCursor -and [char]::IsLowSurrogate($line[$i + 1])) {{
             $cursor--
             $i++
-        }
-    }
+        }}
+    }}
 
     $tmp = $null
     $ctxFile = $null
-    try {
+    try {{
         $tmp = [System.IO.Path]::GetTempFileName()
         $ctxFile = [System.IO.Path]::GetTempFileName()
 
         $histPath = (Get-PSReadLineOption).HistorySavePath
         $recent = @()
-        if ($histPath -and (Test-Path -LiteralPath $histPath)) {
+        if ($histPath -and (Test-Path -LiteralPath $histPath)) {{
             $recent = @(Get-Content -LiteralPath $histPath -Tail 15 -Encoding UTF8 -ErrorAction SilentlyContinue)
-            if ($recent.Count -gt 1) {
+            if ($recent.Count -gt 1) {{
                 [array]::Reverse($recent)
-            }
-        }
-        $sVars = @(Get-Variable -Scope Global -ErrorAction SilentlyContinue | Where-Object {
+            }}
+        }}
+        $sVars = @(Get-Variable -Scope Global -ErrorAction SilentlyContinue | Where-Object {{
             $_.Name -match '^[A-Za-z_][A-Za-z0-9_]*$' -and
             $_.Name -notmatch '^(PWD|HOME|PROFILE|PID|PSVersionTable|PSHOME|PSUICulture|PSCulture|ExecutionContext|Host|MyInvocation|PSBoundParameters|PSCmdlet|PSCommandPath|PSScriptRoot|Sender|Event|EventArgs|EventSubscriber|SourceArgs|SourceEventArgs|Matches|LastExitCode|Error|StackTrace|Input|Args|OFS|ConfirmPreference|DebugPreference|ErrorActionPreference|InformationPreference|ProgressPreference|VerbosePreference|WarningPreference|WhatIfPreference|FormatEnumerationLimit|MaximumHistoryCount|OutputEncoding|NestedPromptLevel|ShellId|true|false|null|_)$' -and
             ($_.Value -is [string] -or $_.Value -is [ValueType])
-        } | Select-Object -First 64 | ForEach-Object {
+        }} | Select-Object -First 64 | ForEach-Object {{
             $vStr = ("$($_.Value)" -replace '[\r\n]+', ' ')
-            if ($vStr.Length -gt 120) { $vStr = $vStr.Substring(0, 120) }
-            @{ name = $_.Name; value = $vStr }
-        })
-        $sFuncs = @(Get-ChildItem Function: -ErrorAction SilentlyContinue | Where-Object {
+            if ($vStr.Length -gt 120) {{ $vStr = $vStr.Substring(0, 120) }}
+            @{{ name = $_.Name; value = $vStr }}
+        }})
+        $sFuncs = @(Get-ChildItem Function: -ErrorAction SilentlyContinue | Where-Object {{
             -not $_.ModuleName -and $_.Name -notmatch '^([A-Za-z]:|__|TabExpansion|Prompt|Clear-Host|more|oss|help|Pause|cd\.\.|cd\\)$'
-        } | Select-Object -First 128 | ForEach-Object {
-            @{ name = $_.Name; desc = 'Session function' }
-        })
-        $ctxPayload = @{
+        }} | Select-Object -First 128 | ForEach-Object {{
+            @{{ name = $_.Name; desc = 'Session function' }}
+        }})
+        $ctxPayload = @{{
             history       = @($recent)
             session_vars  = @($sVars)
             session_funcs = @($sFuncs)
-        } | ConvertTo-Json -Depth 4 -Compress
+        }} | ConvertTo-Json -Depth 4 -Compress
         [System.IO.File]::WriteAllText($ctxFile, $ctxPayload, [System.Text.UTF8Encoding]::new($false))
 
-        if (-not [string]::IsNullOrEmpty($line)) {
+        if (-not [string]::IsNullOrEmpty($line)) {{
             $legacyNativeArgs = ($PSVersionTable.PSVersion.Major -lt 7) -or
                 ($PSVersionTable.PSVersion.Major -eq 7 -and $PSVersionTable.PSVersion.Minor -lt 3) -or
                 ((Get-Variable -Name PSNativeCommandArgumentPassing -ValueOnly -ErrorAction SilentlyContinue) -eq 'Legacy')
-            $initVal = if ($legacyNativeArgs) {
+            $initVal = if ($legacyNativeArgs) {{
                 $escaped = $line -replace '(\\*)"', '$1$1\"'
-                if ($escaped -match '\s') { $escaped -replace '(\\+)$', '$1$1' } else { $escaped }
-            } else {
+                if ($escaped -match '\s') {{ $escaped -replace '(\\+)$', '$1$1' }} else {{ $escaped }}
+            }} else {{
                 $line
-            }
-            zpane --initial "$initVal" --cursor "$cursor" --context-file "$ctxFile" --out-file "$tmp"
-        } else {
-            zpane --context-file "$ctxFile" --out-file "$tmp"
-        }
-        if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $tmp)) {
+            }}
+            zpane --initial "$initVal" --cursor "$cursor" --context-file "$ctxFile"{height_arg} --out-file "$tmp"
+        }} else {{
+            zpane --context-file "$ctxFile"{height_arg} --out-file "$tmp"
+        }}
+        if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $tmp)) {{
             $accepted = [System.IO.File]::ReadAllText($tmp, [System.Text.UTF8Encoding]::new($false))
-            if ($accepted) {
+            if ($accepted) {{
                 $accepted = $accepted.Trim()
-                if ($accepted) {
+                if ($accepted) {{
                     [Microsoft.PowerShell.PSConsoleReadLine]::Replace(0, $line.Length, $accepted)
-                }
-            }
-        }
-    } finally {
-        if ($tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
-        if ($ctxFile) { Remove-Item -LiteralPath $ctxFile -Force -ErrorAction SilentlyContinue }
-    }
-}
+                }}
+            }}
+        }}
+    }} finally {{
+        if ($tmp) {{ Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }}
+        if ($ctxFile) {{ Remove-Item -LiteralPath $ctxFile -Force -ErrorAction SilentlyContinue }}
+    }}
+}}
 "#,
             );
             if let InitBindMode::Bind(chord) = bind_mode {
@@ -966,8 +1032,8 @@ fn render_shell_init(target: ShellInitTarget, bind_mode: InitBindMode) -> String
             out
         }
         ShellInitTarget::Zsh => {
-            let mut out = String::from(
-                r#"_zpane_widget() {
+            let mut out = format!(
+                r#"_zpane_widget() {{
     setopt localoptions localtraps
     local tmp line
     local -a hist_args
@@ -975,16 +1041,16 @@ fn render_shell_init(target: ShellInitTarget, bind_mode: InitBindMode) -> String
     trap 'rm -f -- "$tmp"' EXIT INT TERM
     hist_args=()
     while IFS= read -r line; do
-        line="${line#"${line%%[![:space:]]*}"}"
-        [[ -n "$line" ]] && hist_args=(--history "$line" "${hist_args[@]}")
+        line="${{line#"${{line%%[![:space:]]*}}"}}"
+        [[ -n "$line" ]] && hist_args=(--history "$line" "${{hist_args[@]}}")
     done < <(fc -ln -15 2>/dev/null || true)
-    if zpane --initial "$BUFFER" --cursor "$CURSOR" "${hist_args[@]}" --out-file "$tmp" && [[ -s "$tmp" ]]; then
+    if zpane --initial "$BUFFER" --cursor "$CURSOR" "${{hist_args[@]}}"{height_arg} --out-file "$tmp" && [[ -s "$tmp" ]]; then
         BUFFER="$(<"$tmp")"
-        CURSOR=${#BUFFER}
+        CURSOR=${{#BUFFER}}
     fi
     rm -f -- "$tmp"
     zle redisplay
-}
+}}
 zle -N _zpane_widget
 "#,
             );
@@ -995,24 +1061,32 @@ zle -N _zpane_widget
             out
         }
         ShellInitTarget::Bash => {
-            let mut out = String::from(
-                r#"_zpane_readline() {
-    local tmp line
+            let mut out = format!(
+                r#"_zpane_readline() {{
+    local tmp line cursor prefix
     local -a hist_args=()
     tmp="$(umask 077 && mktemp)" || return
-    trap 'rm -f -- "$tmp"' RETURN INT TERM
+    trap 'rm -f -- "$tmp"; trap - RETURN' RETURN
+    cursor="${{READLINE_POINT:-0}}"
+    if (( cursor > 0 )) && [[ "$READLINE_LINE" == *[![:ascii:]]* ]]; then
+        prefix="$(printf '%s' "$READLINE_LINE" | dd bs=1 count="$cursor" 2>/dev/null; printf x)"
+        cursor=$(( ${{#prefix}} - 1 ))
+    fi
     while IFS= read -r line; do
         if [[ "$line" =~ ^[[:space:]]*[0-9]+\*?[[:space:]]+(.+)$ ]]; then
-            hist_args=(--history "${BASH_REMATCH[1]}" ${hist_args[@]+"${hist_args[@]}"})
+            hist_args=(--history "${{BASH_REMATCH[1]}}" ${{hist_args[@]+"${{hist_args[@]}}"}})
         fi
     done < <(HISTTIMEFORMAT='' history 15 2>/dev/null || true)
-    if zpane --initial "$READLINE_LINE" --cursor "$READLINE_POINT" ${hist_args[@]+"${hist_args[@]}"} --out-file "$tmp" && [[ -s "$tmp" ]]; then
+    if zpane --initial "$READLINE_LINE" --cursor "$cursor" ${{hist_args[@]+"${{hist_args[@]}}"}}{height_arg} --out-file "$tmp" && [[ -s "$tmp" ]]; then
         READLINE_LINE="$(<"$tmp")"
-        READLINE_POINT=${#READLINE_LINE}
+        if [[ "$READLINE_LINE" == *[![:ascii:]]* ]]; then
+            READLINE_POINT=$(( $(printf '%s' "$READLINE_LINE" | wc -c) ))
+        else
+            READLINE_POINT=${{#READLINE_LINE}}
+        fi
     fi
     rm -f -- "$tmp"
-    trap - RETURN INT TERM
-}
+}}
 "#,
             );
             if let InitBindMode::Bind(chord) = bind_mode {
@@ -1022,7 +1096,7 @@ zle -N _zpane_widget
             out
         }
         ShellInitTarget::Fish => {
-            let mut out = String::from(
+            let mut out = format!(
                 r#"function _zpane_fish
     set -l old_umask (umask)
     umask 077
@@ -1041,9 +1115,9 @@ zle -N _zpane_widget
         end
     end
     if test (count $buf) -gt 0
-        zpane --initial "$buf" --cursor "$cursor" $hist_args --out-file "$tmp"
+        zpane --initial "$buf" --cursor "$cursor" $hist_args{height_arg} --out-file "$tmp"
     else
-        zpane --initial "" --cursor 0 $hist_args --out-file "$tmp"
+        zpane --initial "" --cursor 0 $hist_args{height_arg} --out-file "$tmp"
     end
     if test $status -eq 0 -a -s "$tmp"
         set -l accepted (string trim -- (string collect < "$tmp"))
@@ -1063,36 +1137,36 @@ end
             out
         }
         ShellInitTarget::Nushell => {
-            let mut out = String::from(
-                r#"def _zpane_widget [] {
+            let mut out = format!(
+                r#"def _zpane_widget [] {{
     let line = (commandline)
     let cursor = (commandline get-cursor)
     let tmp = (mktemp -t zpane.XXXXXX)
     let hist_args = (
-        try {
+        try {{
             history
             | last 15
             | get command
             | reverse
-            | where {|c| ($c | str trim | is-not-empty) }
-            | each {|c| ["--history", ($c | str trim)] }
+            | where {{|c| ($c | str trim | is-not-empty) }}
+            | each {{|c| ["--history", ($c | str trim)] }}
             | flatten
-        } catch { [] }
+        }} catch {{ [] }}
     )
-    try {
-        ^zpane --initial $line --cursor ($cursor | into string) ...$hist_args --out-file $tmp
-        if $env.LAST_EXIT_CODE == 0 and ($tmp | path exists) {
+    try {{
+        ^zpane --initial $line --cursor ($cursor | into string) ...$hist_args{nu_height_arg} --out-file $tmp
+        if $env.LAST_EXIT_CODE == 0 and ($tmp | path exists) {{
             let accepted = (open --raw $tmp | str trim)
-            if ($accepted | is-not-empty) {
+            if ($accepted | is-not-empty) {{
                 commandline edit --replace $accepted
                 commandline set-cursor --end
-            }
-        }
-    } catch { }
-    if ($tmp | path exists) {
+            }}
+        }}
+    }} catch {{ }}
+    if ($tmp | path exists) {{
         rm -f $tmp
-    }
-}
+    }}
+}}
 "#,
             );
             if let InitBindMode::Bind(chord) = bind_mode {
@@ -1100,6 +1174,7 @@ end
                 out.push_str(&format!(
                     r#"$env.config.keybindings = (
     ($env.config.keybindings? | default [])
+    | where name != "zpane_widget"
     | append {{
         name: zpane_widget
         modifier: {modifier}
@@ -1133,6 +1208,7 @@ enum PendingMode {
     Doctor,
     SyncPs { warm: bool },
     Init(ShellInitTarget),
+    InitSubcmd(Option<ShellInitTarget>),
     InspectFlag(String),
     InspectSubcmd,
 }
@@ -1144,12 +1220,14 @@ enum CliCommand {
     Init {
         target: ShellInitTarget,
         bind_mode: InitBindMode,
+        height: Option<HeightSpec>,
     },
     ClearCache {
         json: bool,
     },
     Doctor {
         json: bool,
+        strict: bool,
     },
     SyncPs {
         warm: bool,
@@ -1166,7 +1244,7 @@ enum CliCommand {
 fn parse_dimension(flag: &str, raw: &str, min: usize) -> anyhow::Result<usize> {
     let val = raw
         .parse::<usize>()
-        .map_err(|_| anyhow::anyhow!("Invalid integer for {flag}: {raw}"))?;
+        .map_err(|_| anyhow::anyhow!("Invalid integer for {flag}: {}", sanitize_error_arg(raw)))?;
     if val < min {
         anyhow::bail!("{flag} must be at least {min}, got {val}");
     }
@@ -1263,16 +1341,18 @@ fn prepare_out_file(path: &Path) -> anyhow::Result<()> {
     if !ensure_regular_non_symlink_if_exists(path)? {
         return Ok(());
     }
+    let safe_path = sanitize_error_arg(&path.to_string_lossy());
     let file = fs::OpenOptions::new()
         .write(true)
         .truncate(true)
         .open(path)
-        .map_err(|e| anyhow::anyhow!("Failed to prepare output file '{}': {e}", path.display()))?;
+        .map_err(|e| anyhow::anyhow!("Failed to prepare output file '{safe_path}': {e}"))?;
     verify_and_secure_out_file(&file, path)
 }
 
 fn write_out_file(path: &Path, content: &str) -> anyhow::Result<()> {
     let exists = ensure_regular_non_symlink_if_exists(path)?;
+    let safe_path = sanitize_error_arg(&path.to_string_lossy());
     let mut opts = fs::OpenOptions::new();
     if exists {
         opts.write(true).truncate(true);
@@ -1286,11 +1366,11 @@ fn write_out_file(path: &Path, content: &str) -> anyhow::Result<()> {
     }
     let mut file = opts
         .open(path)
-        .map_err(|e| anyhow::anyhow!("Failed to write output file '{}': {e}", path.display()))?;
+        .map_err(|e| anyhow::anyhow!("Failed to write output file '{safe_path}': {e}"))?;
     verify_and_secure_out_file(&file, path)?;
     file.write_all(content.as_bytes())
         .and_then(|()| file.flush())
-        .map_err(|e| anyhow::anyhow!("Failed to write output file '{}': {e}", path.display()))
+        .map_err(|e| anyhow::anyhow!("Failed to write output file '{safe_path}': {e}"))
 }
 
 fn merge_runtime_context(base: &mut RuntimeContext, incoming: RuntimeContext) {
@@ -1393,13 +1473,11 @@ fn parse_init_subcommand(args: &[String]) -> anyhow::Result<CliCommand> {
     let mut target: Option<ShellInitTarget> = None;
     let mut bind_chord: Option<InitKeyChord> = None;
     let mut no_bind = false;
+    let mut height: Option<HeightSpec> = None;
     let mut i = 1;
 
     while i < args.len() {
         let arg = args[i].as_str();
-        if arg == "-h" || arg == "--help" {
-            return Ok(CliCommand::Help);
-        }
         if arg.starts_with('-') {
             let (flag, inline_val) = if arg.starts_with("--") {
                 match arg.split_once('=') {
@@ -1415,6 +1493,9 @@ fn parse_init_subcommand(args: &[String]) -> anyhow::Result<CliCommand> {
                     return Ok(CliCommand::Help);
                 }
                 "--bind" => {
+                    if bind_chord.is_some() {
+                        anyhow::bail!("Duplicate option --bind");
+                    }
                     let val = take_flag_value(flag, inline_val, args, &mut i)?;
                     bind_chord = Some(InitKeyChord::parse(val)?);
                 }
@@ -1422,6 +1503,12 @@ fn parse_init_subcommand(args: &[String]) -> anyhow::Result<CliCommand> {
                     ensure_no_inline_value(flag, inline_val)?;
                     no_bind = true;
                     i += 1;
+                }
+                "--height" => {
+                    let val = take_flag_value(flag, inline_val, args, &mut i)?;
+                    height = Some(HeightSpec::parse(val).map_err(|msg| {
+                        anyhow::anyhow!("Invalid {flag}: {}", sanitize_error_arg(&msg))
+                    })?);
                 }
                 _ => {
                     anyhow::bail!(
@@ -1445,11 +1532,16 @@ fn parse_init_subcommand(args: &[String]) -> anyhow::Result<CliCommand> {
         anyhow::bail!("Missing shell target for `init` (expected: pwsh, zsh, bash, fish, nu)");
     };
     let bind_mode = resolve_init_bind_mode(bind_chord, no_bind)?;
-    Ok(CliCommand::Init { target, bind_mode })
+    Ok(CliCommand::Init {
+        target,
+        bind_mode,
+        height,
+    })
 }
 
 fn parse_doctor_subcommand(args: &[String]) -> anyhow::Result<CliCommand> {
     let mut json = false;
+    let mut strict = false;
     let mut i = 1;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -1471,6 +1563,11 @@ fn parse_doctor_subcommand(args: &[String]) -> anyhow::Result<CliCommand> {
                 json = true;
                 i += 1;
             }
+            "--strict" => {
+                ensure_no_inline_value(flag, inline_val)?;
+                strict = true;
+                i += 1;
+            }
             _ => {
                 anyhow::bail!(
                     "Unexpected argument '{}' for `doctor`",
@@ -1479,7 +1576,7 @@ fn parse_doctor_subcommand(args: &[String]) -> anyhow::Result<CliCommand> {
             }
         }
     }
-    Ok(CliCommand::Doctor { json })
+    Ok(CliCommand::Doctor { json, strict })
 }
 
 fn parse_cli_args(args: &[String]) -> anyhow::Result<CliCommand> {
@@ -1502,8 +1599,10 @@ fn parse_cli_args(args: &[String]) -> anyhow::Result<CliCommand> {
     let mut mode_cmd: Option<PendingMode> = None;
     let mut inspect_tokens: Vec<String> = Vec::new();
     let mut json = false;
+    let mut strict = false;
     let mut init_bind_chord: Option<InitKeyChord> = None;
     let mut init_no_bind = false;
+    let mut seen_interactive_only = false;
 
     let mut saw_double_dash = false;
     let mut has_positional = false;
@@ -1532,6 +1631,22 @@ fn parse_cli_args(args: &[String]) -> anyhow::Result<CliCommand> {
                 mode_cmd = Some(PendingMode::Doctor);
                 i += 1;
                 continue;
+            }
+            if !saw_double_dash && !has_positional && mode_cmd.is_none() && arg == "init" {
+                mode_cmd = Some(PendingMode::InitSubcmd(None));
+                i += 1;
+                continue;
+            }
+            if let Some(PendingMode::InitSubcmd(ref mut target)) = mode_cmd {
+                if target.is_none() {
+                    *target = Some(ShellInitTarget::parse(arg)?);
+                    i += 1;
+                    continue;
+                }
+                anyhow::bail!(
+                    "Unexpected argument '{}' for `init`",
+                    sanitize_error_arg(arg)
+                );
             }
             if in_inspect_subcmd {
                 inspect_tokens.push(arg.to_string());
@@ -1576,6 +1691,11 @@ fn parse_cli_args(args: &[String]) -> anyhow::Result<CliCommand> {
                 json = true;
                 i += 1;
             }
+            "--strict" => {
+                ensure_no_inline_value(flag, inline_val)?;
+                strict = true;
+                i += 1;
+            }
             "--clear-cache" => {
                 ensure_no_inline_value(flag, inline_val)?;
                 if mode_cmd.is_some() {
@@ -1600,6 +1720,9 @@ fn parse_cli_args(args: &[String]) -> anyhow::Result<CliCommand> {
                 mode_cmd = Some(PendingMode::Init(ShellInitTarget::parse(target)?));
             }
             "--bind" => {
+                if init_bind_chord.is_some() {
+                    anyhow::bail!("Duplicate option --bind");
+                }
                 let val = take_flag_value(flag, inline_val, args, &mut i)?;
                 init_bind_chord = Some(InitKeyChord::parse(val)?);
             }
@@ -1635,10 +1758,12 @@ fn parse_cli_args(args: &[String]) -> anyhow::Result<CliCommand> {
             "--initial" => {
                 let val = take_flag_value(flag, inline_val, args, &mut i)?;
                 initial_buffer = val.to_string();
+                seen_interactive_only = true;
             }
             "--cursor" => {
                 let val = take_flag_value(flag, inline_val, args, &mut i)?;
                 cursor_offset = Some(parse_cursor_offset(val)?);
+                seen_interactive_only = true;
             }
             "--out-file" => {
                 let val = take_flag_value(flag, inline_val, args, &mut i)?;
@@ -1646,15 +1771,18 @@ fn parse_cli_args(args: &[String]) -> anyhow::Result<CliCommand> {
                     anyhow::bail!("Option --out-file path must not be empty");
                 }
                 out_file = Some(PathBuf::from(val));
+                seen_interactive_only = true;
             }
             "--width" => {
                 let val = take_flag_value(flag, inline_val, args, &mut i)?;
                 fallback_width = parse_dimension(flag, val, ui::Viewport::MIN_WIDTH)?;
+                seen_interactive_only = true;
             }
             "--height" => {
                 let val = take_flag_value(flag, inline_val, args, &mut i)?;
-                let spec = HeightSpec::parse(val)
-                    .map_err(|msg| anyhow::anyhow!("Invalid {flag}: {msg}"))?;
+                let spec = HeightSpec::parse(val).map_err(|msg| {
+                    anyhow::anyhow!("Invalid {flag}: {}", sanitize_error_arg(&msg))
+                })?;
                 if let HeightSpec::Rows(rows) = spec {
                     fallback_height = rows;
                 }
@@ -1691,15 +1819,45 @@ fn parse_cli_args(args: &[String]) -> anyhow::Result<CliCommand> {
         }
     }
 
-    if !matches!(mode_cmd, Some(PendingMode::Init(_)))
-        && (init_bind_chord.is_some() || init_no_bind)
-    {
+    let is_init_mode = matches!(
+        mode_cmd,
+        Some(PendingMode::Init(_) | PendingMode::InitSubcmd(_))
+    );
+    if !is_init_mode && (init_bind_chord.is_some() || init_no_bind) {
         anyhow::bail!("Options --bind and --no-bind can only be used with `init` or `--init`");
+    }
+    if strict && !matches!(mode_cmd, Some(PendingMode::Doctor)) {
+        anyhow::bail!("Option --strict can only be used with `doctor` or `--doctor`");
+    }
+    let seen_context =
+        !context_args.is_empty() || git_branch_override.is_some() || !history_overrides.is_empty();
+    if mode_cmd.is_some() && seen_interactive_only {
+        anyhow::bail!(
+            "Interactive options (--initial, --cursor, --out-file, --width) cannot be used with standalone commands"
+        );
+    }
+    if mode_cmd.is_some() && !is_init_mode && height_spec.is_some() {
+        anyhow::bail!("Option --height can only be used interactively or with `init`/`--init`");
+    }
+    if matches!(
+        mode_cmd,
+        Some(
+            PendingMode::ClearCache
+                | PendingMode::Doctor
+                | PendingMode::SyncPs { .. }
+                | PendingMode::Init(_)
+                | PendingMode::InitSubcmd(_)
+        )
+    ) && seen_context
+    {
+        anyhow::bail!(
+            "Context options (--context, --context-file, --git-branch, --history) cannot be used with this command"
+        );
     }
 
     match mode_cmd {
         Some(PendingMode::ClearCache) => return Ok(CliCommand::ClearCache { json }),
-        Some(PendingMode::Doctor) => return Ok(CliCommand::Doctor { json }),
+        Some(PendingMode::Doctor) => return Ok(CliCommand::Doctor { json, strict }),
         Some(PendingMode::SyncPs { warm }) => return Ok(CliCommand::SyncPs { warm, json }),
         Some(PendingMode::Init(target)) => {
             if json {
@@ -1708,7 +1866,29 @@ fn parse_cli_args(args: &[String]) -> anyhow::Result<CliCommand> {
                 );
             }
             let bind_mode = resolve_init_bind_mode(init_bind_chord, init_no_bind)?;
-            return Ok(CliCommand::Init { target, bind_mode });
+            return Ok(CliCommand::Init {
+                target,
+                bind_mode,
+                height: height_spec,
+            });
+        }
+        Some(PendingMode::InitSubcmd(maybe_target)) => {
+            if json {
+                anyhow::bail!(
+                    "Option --json requires a non-interactive command (--doctor, --inspect, --clear-cache, --sync-ps, or --warm)"
+                );
+            }
+            let Some(target) = maybe_target else {
+                anyhow::bail!(
+                    "Missing shell target for `init` (expected: pwsh, zsh, bash, fish, nu)"
+                );
+            };
+            let bind_mode = resolve_init_bind_mode(init_bind_chord, init_no_bind)?;
+            return Ok(CliCommand::Init {
+                target,
+                bind_mode,
+                height: height_spec,
+            });
         }
         Some(PendingMode::InspectFlag(raw)) => {
             let runtime_context =
@@ -1858,6 +2038,19 @@ fn build_interactive_session<I: zpane::discovery::Introspect>(
     }
 }
 
+fn doctor_report_has_strict_errors(report: &zpane::discovery::DoctorReport) -> bool {
+    matches!(
+        report.config.status.as_str(),
+        "error" | "broken_symlink" | "not_a_file"
+    ) || matches!(
+        report.cache.ps_metadata.status.as_str(),
+        "invalid" | "unreadable" | "oversized" | "not_a_file"
+    ) || matches!(
+        report.cache.cli_cache.status.as_str(),
+        "invalid" | "unreadable" | "oversized" | "not_a_file"
+    ) || !report.specs.invalid_files.is_empty()
+}
+
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     let dialect = ShellDialect::detect();
@@ -1871,8 +2064,12 @@ fn main() -> anyhow::Result<()> {
             print!("{HELP_TEXT}");
             return Ok(());
         }
-        CliCommand::Init { target, bind_mode } => {
-            print!("{}", render_shell_init(target, bind_mode));
+        CliCommand::Init {
+            target,
+            bind_mode,
+            height,
+        } => {
+            print!("{}", render_shell_init(target, bind_mode, height));
             return Ok(());
         }
         CliCommand::ClearCache { json } => {
@@ -1884,12 +2081,16 @@ fn main() -> anyhow::Result<()> {
             }
             return Ok(());
         }
-        CliCommand::Doctor { json } => {
+        CliCommand::Doctor { json, strict } => {
             let report = collect_doctor_report();
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 print!("{}", format_doctor_human(&report));
+            }
+            if strict && doctor_report_has_strict_errors(&report) {
+                let _ = io::stdout().flush();
+                std::process::exit(1);
             }
             return Ok(());
         }
@@ -1974,10 +2175,17 @@ fn main() -> anyhow::Result<()> {
     let effective_height_spec = opts.height_spec.or(user_config.ui.height);
     let min_height = user_config.ui.effective_min_height();
 
-    let (tw, th) = size().unwrap_or((
-        opts.fallback_width.min(u16::MAX as usize) as u16,
-        opts.fallback_height.min(u16::MAX as usize) as u16,
-    ));
+    let (raw_tw, raw_th) = size().unwrap_or((0, 0));
+    let tw = if raw_tw == 0 {
+        opts.fallback_width.min(u16::MAX as usize) as u16
+    } else {
+        raw_tw
+    };
+    let th = if raw_th == 0 {
+        opts.fallback_height.min(u16::MAX as usize) as u16
+    } else {
+        raw_th
+    };
     let requested_inline =
         ui::resolve_inline_height(th as usize, effective_height_spec, min_height);
 
@@ -2285,6 +2493,7 @@ mod tests {
             CliCommand::Init {
                 target: ShellInitTarget::Pwsh,
                 bind_mode: default_bind,
+                height: None,
             }
         );
         assert_eq!(
@@ -2292,6 +2501,7 @@ mod tests {
             CliCommand::Init {
                 target: ShellInitTarget::Pwsh,
                 bind_mode: default_bind,
+                height: None,
             }
         );
         assert_eq!(
@@ -2299,6 +2509,7 @@ mod tests {
             CliCommand::Init {
                 target: ShellInitTarget::Zsh,
                 bind_mode: default_bind,
+                height: None,
             }
         );
         assert_eq!(
@@ -2306,6 +2517,7 @@ mod tests {
             CliCommand::Init {
                 target: ShellInitTarget::Bash,
                 bind_mode: default_bind,
+                height: None,
             }
         );
         assert_eq!(
@@ -2313,6 +2525,7 @@ mod tests {
             CliCommand::Init {
                 target: ShellInitTarget::Fish,
                 bind_mode: default_bind,
+                height: None,
             }
         );
         assert_eq!(
@@ -2320,6 +2533,7 @@ mod tests {
             CliCommand::Init {
                 target: ShellInitTarget::Nushell,
                 bind_mode: default_bind,
+                height: None,
             }
         );
         assert_eq!(
@@ -2327,6 +2541,7 @@ mod tests {
             CliCommand::Init {
                 target: ShellInitTarget::Nushell,
                 bind_mode: default_bind,
+                height: None,
             }
         );
 
@@ -2337,7 +2552,7 @@ mod tests {
             ShellInitTarget::Fish,
             ShellInitTarget::Nushell,
         ] {
-            let script = render_shell_init(target, default_bind);
+            let script = render_shell_init(target, default_bind, None);
             assert!(script.contains("zpane --initial"));
             assert!(script.contains("--cursor"));
             assert!(script.contains("--out-file"));
@@ -2361,10 +2576,11 @@ mod tests {
             CliCommand::Init {
                 target: ShellInitTarget::Fish,
                 bind_mode: default_bind,
+                height: None,
             }
         );
 
-        let pwsh = render_shell_init(ShellInitTarget::Pwsh, default_bind);
+        let pwsh = render_shell_init(ShellInitTarget::Pwsh, default_bind, None);
         assert!(pwsh.contains("function Invoke-ZpaneWidget"));
         assert!(pwsh.contains("Set-PSReadLineKeyHandler -Chord 'Alt+m'"));
         assert!(pwsh.contains("--cursor \"$cursor\""));
@@ -2375,7 +2591,7 @@ mod tests {
         assert!(pwsh.contains("$LASTEXITCODE -eq 0"));
         assert!(!pwsh.contains("Invoke-Expression"));
 
-        let fish = render_shell_init(ShellInitTarget::Fish, default_bind);
+        let fish = render_shell_init(ShellInitTarget::Fish, default_bind, None);
         assert!(fish.contains("umask 077"));
         assert!(fish.contains("umask $old_umask"));
         assert!(fish.contains("commandline -C"));
@@ -2386,7 +2602,7 @@ mod tests {
         assert!(fish.contains("bind \\em _zpane_fish"));
         assert!(!fish.contains("eval "));
 
-        let zsh = render_shell_init(ShellInitTarget::Zsh, default_bind);
+        let zsh = render_shell_init(ShellInitTarget::Zsh, default_bind, None);
         assert!(zsh.contains("tmp=\"$(umask 077 && mktemp)\" || return"));
         assert!(zsh.contains("setopt localoptions localtraps"));
         assert!(zsh.contains("trap 'rm -f -- \"$tmp\"' EXIT INT TERM"));
@@ -2395,20 +2611,21 @@ mod tests {
         assert!(zsh.contains("bindkey '^[m' _zpane_widget"));
         assert!(!zsh.contains("eval "));
 
-        let bash = render_shell_init(ShellInitTarget::Bash, default_bind);
+        let bash = render_shell_init(ShellInitTarget::Bash, default_bind, None);
         assert!(bash.contains("tmp=\"$(umask 077 && mktemp)\" || return"));
-        assert!(bash.contains("trap 'rm -f -- \"$tmp\"' RETURN INT TERM"));
+        assert!(bash.contains("trap 'rm -f -- \"$tmp\"; trap - RETURN' RETURN"));
         assert!(bash.contains("history 15 2>/dev/null || true"));
-        assert!(bash.contains("--initial \"$READLINE_LINE\" --cursor \"$READLINE_POINT\""));
+        assert!(bash.contains("--initial \"$READLINE_LINE\" --cursor \"$cursor\""));
         assert!(bash.contains("bind -x '\"\\em\": _zpane_readline'"));
         assert!(!bash.contains("eval "));
 
-        let nu = render_shell_init(ShellInitTarget::Nushell, default_bind);
+        let nu = render_shell_init(ShellInitTarget::Nushell, default_bind, None);
         assert!(nu.contains("def _zpane_widget []"));
         assert!(nu.contains("commandline get-cursor"));
         assert!(nu.contains("commandline edit --replace $accepted"));
         assert!(nu.contains("commandline set-cursor --end"));
         assert!(nu.contains("$env.config.keybindings"));
+        assert!(nu.contains("where name != \"zpane_widget\""));
         assert!(nu.contains("modifier: alt"));
         assert!(nu.contains("keycode: char_m"));
         assert!(!nu.contains("eval "));
@@ -2438,9 +2655,14 @@ mod tests {
                 let cmd = parse_cli_args(&s(&argv))
                     .unwrap_or_else(|e| panic!("parse {argv:?} failed: {e}"));
                 match cmd {
-                    CliCommand::Init { target, bind_mode } => {
+                    CliCommand::Init {
+                        target,
+                        bind_mode,
+                        height,
+                    } => {
                         assert_eq!(bind_mode, InitBindMode::Disabled);
-                        let script = render_shell_init(target, bind_mode);
+                        assert_eq!(height, None);
+                        let script = render_shell_init(target, bind_mode, height);
                         assert!(script.contains(expected_def), "{shell_arg} missing def");
                         assert!(
                             !script.contains(forbidden_bind),
@@ -2459,6 +2681,7 @@ mod tests {
             CliCommand::Init {
                 target: ShellInitTarget::Pwsh,
                 bind_mode: InitBindMode::Bind(ctrl_g),
+                height: None,
             }
         );
         assert_eq!(
@@ -2466,76 +2689,82 @@ mod tests {
             CliCommand::Init {
                 target: ShellInitTarget::Zsh,
                 bind_mode: InitBindMode::Bind(ctrl_g),
+                height: None,
             }
         );
 
         assert!(
-            render_shell_init(ShellInitTarget::Pwsh, InitBindMode::Bind(ctrl_g))
+            render_shell_init(ShellInitTarget::Pwsh, InitBindMode::Bind(ctrl_g), None)
                 .contains("Set-PSReadLineKeyHandler -Chord 'Ctrl+g'")
         );
         assert!(
-            render_shell_init(ShellInitTarget::Zsh, InitBindMode::Bind(ctrl_g))
+            render_shell_init(ShellInitTarget::Zsh, InitBindMode::Bind(ctrl_g), None)
                 .contains("bindkey '^G' _zpane_widget")
         );
         assert!(
-            render_shell_init(ShellInitTarget::Bash, InitBindMode::Bind(ctrl_g))
+            render_shell_init(ShellInitTarget::Bash, InitBindMode::Bind(ctrl_g), None)
                 .contains("bind -x '\"\\C-g\": _zpane_readline'")
         );
         assert!(
-            render_shell_init(ShellInitTarget::Fish, InitBindMode::Bind(ctrl_g))
+            render_shell_init(ShellInitTarget::Fish, InitBindMode::Bind(ctrl_g), None)
                 .contains("bind \\cg _zpane_fish")
         );
-        let nu_ctrl_g = render_shell_init(ShellInitTarget::Nushell, InitBindMode::Bind(ctrl_g));
+        let nu_ctrl_g =
+            render_shell_init(ShellInitTarget::Nushell, InitBindMode::Bind(ctrl_g), None);
         assert!(nu_ctrl_g.contains("modifier: control"));
         assert!(nu_ctrl_g.contains("keycode: char_g"));
 
         let ctrl_space = InitKeyChord::parse("Ctrl+Space").unwrap();
         assert!(
-            render_shell_init(ShellInitTarget::Pwsh, InitBindMode::Bind(ctrl_space))
+            render_shell_init(ShellInitTarget::Pwsh, InitBindMode::Bind(ctrl_space), None)
                 .contains("-Chord 'Ctrl+Spacebar'")
         );
         assert!(
-            render_shell_init(ShellInitTarget::Zsh, InitBindMode::Bind(ctrl_space))
+            render_shell_init(ShellInitTarget::Zsh, InitBindMode::Bind(ctrl_space), None)
                 .contains("bindkey '^@' _zpane_widget")
         );
         assert!(
-            render_shell_init(ShellInitTarget::Bash, InitBindMode::Bind(ctrl_space))
+            render_shell_init(ShellInitTarget::Bash, InitBindMode::Bind(ctrl_space), None)
                 .contains("bind -x '\"\\C-@\": _zpane_readline'")
         );
         assert!(
-            render_shell_init(ShellInitTarget::Fish, InitBindMode::Bind(ctrl_space))
+            render_shell_init(ShellInitTarget::Fish, InitBindMode::Bind(ctrl_space), None)
                 .contains("bind \\c@ _zpane_fish")
         );
-        let nu_ctrl_space =
-            render_shell_init(ShellInitTarget::Nushell, InitBindMode::Bind(ctrl_space));
+        let nu_ctrl_space = render_shell_init(
+            ShellInitTarget::Nushell,
+            InitBindMode::Bind(ctrl_space),
+            None,
+        );
         assert!(
             nu_ctrl_space.contains("modifier: control") && nu_ctrl_space.contains("keycode: space")
         );
 
         let f2 = InitKeyChord::parse("F2").unwrap();
         assert!(
-            render_shell_init(ShellInitTarget::Pwsh, InitBindMode::Bind(f2))
+            render_shell_init(ShellInitTarget::Pwsh, InitBindMode::Bind(f2), None)
                 .contains("-Chord 'F2'")
         );
         assert!(
-            render_shell_init(ShellInitTarget::Zsh, InitBindMode::Bind(f2))
+            render_shell_init(ShellInitTarget::Zsh, InitBindMode::Bind(f2), None)
                 .contains("bindkey '^[OQ' _zpane_widget")
         );
         assert!(
-            render_shell_init(ShellInitTarget::Bash, InitBindMode::Bind(f2))
+            render_shell_init(ShellInitTarget::Bash, InitBindMode::Bind(f2), None)
                 .contains("bind -x '\"\\eOQ\": _zpane_readline'")
         );
-        let fish_f2 = render_shell_init(ShellInitTarget::Fish, InitBindMode::Bind(f2));
+        let fish_f2 = render_shell_init(ShellInitTarget::Fish, InitBindMode::Bind(f2), None);
         assert!(fish_f2.contains("if test (string split . $version)[1] -ge 4"));
         assert!(fish_f2.contains("bind f2 _zpane_fish"));
         assert!(fish_f2.contains("bind -k f2 _zpane_fish"));
         assert!(
-            render_shell_init(ShellInitTarget::Nushell, InitBindMode::Bind(f2))
+            render_shell_init(ShellInitTarget::Nushell, InitBindMode::Bind(f2), None)
                 .contains("keycode: f2")
         );
 
         let shift_tab = InitKeyChord::parse("Shift+Tab").unwrap();
-        let fish_btab = render_shell_init(ShellInitTarget::Fish, InitBindMode::Bind(shift_tab));
+        let fish_btab =
+            render_shell_init(ShellInitTarget::Fish, InitBindMode::Bind(shift_tab), None);
         assert!(fish_btab.contains("bind shift-tab _zpane_fish"));
         assert!(fish_btab.contains("bind -k btab _zpane_fish"));
 
@@ -3186,7 +3415,7 @@ borders = "plain"
 
     #[test]
     fn test_pwsh_shell_init_and_context_merge_include_session_vars_and_funcs() {
-        let init = render_shell_init(ShellInitTarget::Pwsh, InitBindMode::default());
+        let init = render_shell_init(ShellInitTarget::Pwsh, InitBindMode::default(), None);
         assert!(init.contains("session_vars"));
         assert!(init.contains("session_funcs"));
         assert!(init.contains("--context-file"));
@@ -3393,27 +3622,59 @@ borders = "plain"
 
         assert_eq!(
             parse_cli_args(&s(&["doctor"])).unwrap(),
-            CliCommand::Doctor { json: false }
+            CliCommand::Doctor {
+                json: false,
+                strict: false,
+            }
         );
         assert_eq!(
             parse_cli_args(&s(&["doctor", "--json"])).unwrap(),
-            CliCommand::Doctor { json: true }
+            CliCommand::Doctor {
+                json: true,
+                strict: false,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&s(&["doctor", "--json", "--strict"])).unwrap(),
+            CliCommand::Doctor {
+                json: true,
+                strict: true,
+            }
         );
         assert_eq!(
             parse_cli_args(&s(&["--doctor"])).unwrap(),
-            CliCommand::Doctor { json: false }
+            CliCommand::Doctor {
+                json: false,
+                strict: false,
+            }
         );
         assert_eq!(
             parse_cli_args(&s(&["--doctor", "--json"])).unwrap(),
-            CliCommand::Doctor { json: true }
+            CliCommand::Doctor {
+                json: true,
+                strict: false,
+            }
         );
         assert_eq!(
             parse_cli_args(&s(&["--json", "--doctor"])).unwrap(),
-            CliCommand::Doctor { json: true }
+            CliCommand::Doctor {
+                json: true,
+                strict: false,
+            }
         );
         assert_eq!(
             parse_cli_args(&s(&["--json", "doctor"])).unwrap(),
-            CliCommand::Doctor { json: true }
+            CliCommand::Doctor {
+                json: true,
+                strict: false,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&s(&["--strict", "--doctor"])).unwrap(),
+            CliCommand::Doctor {
+                json: false,
+                strict: true,
+            }
         );
         assert_eq!(
             parse_cli_args(&s(&["doctor", "-h"])).unwrap(),

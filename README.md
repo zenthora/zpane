@@ -53,9 +53,9 @@ See [`docs/prior-art-and-alternatives.md`](docs/prior-art-and-alternatives.md) f
   - **Rich PowerShell CLR Reflection & MAML Help (`ps_metadata.json`)**: Supports `pwsh` with automatic Windows PowerShell 5.1 (`powershell.exe`) fallback. Indexes Cmdlets, Functions, and Aliases with parameter types, shorthand Parameter Aliases, `[Switch]` flags (`[Flag]`), `[ValidateSet]` / `Enum` / `[ArgumentCompletions]` values, `[ValidateRange]` bounds, mandatory/positional/pipeline-binding metadata, `ParameterSet` memberships, optional user-profile sync (`sync_profile = true`), and lazy MAML `*-Help.xml` / `Get-Help` documentation enrichment.
   - **Asynchronous JIT CLI Introspection (`cli_cache_<dialect>.json`)**: Scans `PATH` for native executables (`.exe`/`.cmd`/`.bat` on Windows; `+x` binaries and symlinks on macOS, Linux, and Termux) and lazily introspects `--help` / `-h` in a LIFO-prioritized background worker with lazy executable fingerprinting and a configurable timeout (`introspect_timeout_ms`, default `750`ms). Includes section-aware grammar parsers for **Cobra** (`gh`, `kubectl`, `docker`), **Clap** (`cargo`, `rg`, `fd`, `prek`), **Knack / Argparse** (`az`, Python CLIs), **winget**, and **git** (`-h`), plus Unix **`man`-page** fallback when `--help` yields no options.
 - **Declarative Specs, Carapace Bridge & Project-Local Tasks**:
-  - Loads custom `carapace-spec` (`.yaml`/`.yml`/`.json`) and simplified Fig (`.json`) specs in XDG precedence order (`zpane/specs` → `carapace/specs` → legacy cache fallback), queries `carapace <cmd> export` automatically when `--help`/`-h` parsing yields no entries, and discovers project-local tasks in the current working directory without spawning subprocesses (`package.json`, `justfile`/`.justfile`, `GNUmakefile`/`makefile`/`Makefile`, `mise.toml`/`.mise.toml`).
+  - Loads custom `carapace-spec` (`.yaml`/`.yml`/`.json`) and simplified Fig (`.json`) specs in XDG precedence order (`zpane/specs` → `carapace/specs` → legacy cache fallback), queries `carapace <cmd> export` automatically when `--help`/`-h` parsing yields no entries, and discovers project-local tasks in the current working directory without spawning subprocesses (`package.json`, `justfile`/`.justfile`, `GNUmakefile`/`makefile`/`Makefile`, `mise.toml`/`.mise.toml` and nested mise configs, `Taskfile.yml`/`Taskfile.yaml`, `deno.json`/`deno.jsonc`, and `.cargo/config.toml`/`.cargo/config`).
 - **Dynamic Runtime Context, Cursor-Aware Editing & Pipeline Chaining**:
-  - Automatically detects Git branches (including linked worktrees), working-directory entries, and shell history (`ConsoleHost_history.txt`, `~/.zsh_history`, `~/.bash_history`, `fish_history`, Nushell `history.txt`), indexes shell RC aliases/functions, displays subcommand breadcrumb trails and committed-token markers, preserves trailing prompt text via `--cursor <OFFSET>`, and chains pipeline stages in place with `Ctrl+O` / `Alt+|`.
+  - Automatically detects Git branches (including linked worktrees), working-directory entries, and shell history (`ConsoleHost_history.txt`, `~/.zsh_history`, `~/.bash_history`, `fish_history`, Nushell `history.txt`), indexes shell RC aliases/functions (including Fish `conf.d/*.fish`), displays subcommand breadcrumb trails and committed-token markers, preserves trailing prompt text via `--cursor <OFFSET>`, and chains pipeline stages in place with `Ctrl+O` / `Alt+|`.
 - **Inline & Full-Screen Rendering, Themes, `NO_COLOR` & Custom Keybindings**:
   - Render either full-screen on the alternate buffer or inline below the prompt with `--height <ROWS|PCT>` (e.g. `18`, `45%`; `100%` for full-screen) or `[ui].height` + `[ui].min_height`. Customize `theme` (`dark`, `light`, `ansi16`, `none`), `icons` (`unicode`, `ascii`), `borders` (`rounded`, `plain`, `ascii`), and `[keybindings]` in `config.toml`; `NO_COLOR` and `TERM=dumb` automatically switch to monochrome bold/reverse rendering.
 - **Automatic Shell Dialect Adaptation (`PowerShell`, `POSIX`, `Fish`, and `Nushell`)**:
@@ -64,8 +64,8 @@ See [`docs/prior-art-and-alternatives.md`](docs/prior-art-and-alternatives.md) f
   - Selecting a parameter bound to a specific PowerShell `ParameterSet` (e.g., `Get-Process -Id`) automatically prunes incompatible parameters (such as `-Name`) from Pane 2 and displays the active set in the pane header (`2. Params [Set: Id]`).
 - **Interactive Value Prompts & Scrollable Inspector**:
   - Typing in Pane 3 dynamically creates an interactive `✏ Use "<value>"` entry (inspired by `navi`), while `F1` / `Alt+I` / `Alt+?` opens a scrollable full-description Inspector drawer showing aliases, Parameter Sets, mandatory/positional/pipeline metadata, and MAML docs.
-- **Read-Only Diagnostics (`zpane doctor [--json]`)**:
-  - Inspect detected Shell Dialect and reason, `config.toml` diagnostics and active overrides, cache status/entry counts/age, XDG spec search directories and loaded specs, external provider availability (`pwsh`, `powershell.exe`, `carapace`, `man`), and runtime context without touching or creating any files.
+- **Read-Only Diagnostics (`zpane doctor [--json] [--strict]`)**:
+  - Inspect detected Shell Dialect and reason, `config.toml` diagnostics and active overrides, cache status/entry counts/age, XDG spec search directories and loaded specs, external provider availability (`pwsh`, `powershell.exe`, `carapace`, `man`), and runtime context without touching or creating any files. Pass `--strict` to exit with code `1` when config, cache, or spec errors are present.
 - **Sub-Millisecond Synchronized Terminal Rendering**:
   - Renders directly to `CONOUT$` (Windows) or `/dev/tty` (macOS/Linux/Termux) with DEC Mode 2026 Synchronized Output (`\x1b[?2026h`…`\x1b[?2026l`), event-burst coalescing, and zero-allocation fuzzy subsequence matching (~85µs per interactive step across 5,000+ commands).
 
@@ -161,7 +161,7 @@ zpane --warm
 
 ## Shell Integration
 
-Generate and evaluate the integration script directly with `zpane init` (defaults to `Alt+m`; override with `--bind <CHORD>` such as `--bind Ctrl+g`, `--bind Ctrl+Space`, `--bind F2`, or pass `--no-bind` to define only the widget/helper without registering a keybinding):
+Generate and evaluate the integration script directly with `zpane init` (defaults to `Alt+m`; override with `--bind <CHORD>` such as `--bind Ctrl+g`, `--bind Ctrl+Space`, `--bind F2`, pass `--height <ROWS|PCT>` to pin an inline height, or pass `--no-bind` to define only the widget/helper without registering a keybinding):
 
 - **PowerShell (`$PROFILE`)**: `Invoke-Expression (& zpane init pwsh | Out-String)`
 - **Zsh (`~/.zshrc`)**: `eval "$(zpane init zsh)"`
@@ -182,6 +182,14 @@ function Invoke-ZpaneWidget {
     [Microsoft.PowerShell.PSConsoleReadLine]::GetBufferState([ref]$line, [ref]$cursor)
     if ($null -eq $line) { $line = '' }
     if ($null -eq $cursor -or $cursor -lt 0) { $cursor = $line.Length }
+    $clampedCursor = [Math]::Min($cursor, $line.Length)
+    $cursor = $clampedCursor
+    for ($i = 0; $i -lt $clampedCursor; $i++) {
+        if ([char]::IsHighSurrogate($line[$i]) -and ($i + 1) -lt $clampedCursor -and [char]::IsLowSurrogate($line[$i + 1])) {
+            $cursor--
+            $i++
+        }
+    }
 
     $tmp = $null
     $ctxFile = $null
@@ -278,21 +286,29 @@ bindkey '^[m' _zpane_widget
 
 ```bash
 _zpane_readline() {
-    local tmp line
+    local tmp line cursor prefix
     local -a hist_args=()
     tmp="$(umask 077 && mktemp)" || return
-    trap 'rm -f -- "$tmp"' RETURN INT TERM
+    trap 'rm -f -- "$tmp"; trap - RETURN' RETURN
+    cursor="${READLINE_POINT:-0}"
+    if (( cursor > 0 )) && [[ "$READLINE_LINE" == *[![:ascii:]]* ]]; then
+        prefix="$(printf '%s' "$READLINE_LINE" | dd bs=1 count="$cursor" 2>/dev/null; printf x)"
+        cursor=$(( ${#prefix} - 1 ))
+    fi
     while IFS= read -r line; do
         if [[ "$line" =~ ^[[:space:]]*[0-9]+\*?[[:space:]]+(.+)$ ]]; then
             hist_args=(--history "${BASH_REMATCH[1]}" ${hist_args[@]+"${hist_args[@]}"})
         fi
     done < <(HISTTIMEFORMAT='' history 15 2>/dev/null || true)
-    if zpane --initial "$READLINE_LINE" --cursor "$READLINE_POINT" ${hist_args[@]+"${hist_args[@]}"} --out-file "$tmp" && [[ -s "$tmp" ]]; then
+    if zpane --initial "$READLINE_LINE" --cursor "$cursor" ${hist_args[@]+"${hist_args[@]}"} --out-file "$tmp" && [[ -s "$tmp" ]]; then
         READLINE_LINE="$(<"$tmp")"
-        READLINE_POINT=${#READLINE_LINE}
+        if [[ "$READLINE_LINE" == *[![:ascii:]]* ]]; then
+            READLINE_POINT=$(( $(printf '%s' "$READLINE_LINE" | wc -c) ))
+        else
+            READLINE_POINT=${#READLINE_LINE}
+        fi
     fi
     rm -f -- "$tmp"
-    trap - RETURN INT TERM
 }
 bind -x '"\em": _zpane_readline'
 ```
@@ -359,7 +375,7 @@ def _zpane_widget [] {
             let accepted = (open --raw $tmp | str trim)
             if ($accepted | is-not-empty) {
                 commandline edit --replace $accepted
-                commandline set-cursor ($accepted | str length)
+                commandline set-cursor --end
             }
         }
     } catch { }
@@ -369,6 +385,7 @@ def _zpane_widget [] {
 }
 $env.config.keybindings = (
     ($env.config.keybindings? | default [])
+    | where name != "zpane_widget"
     | append {
         name: zpane_widget
         modifier: alt
@@ -388,7 +405,7 @@ $env.config.keybindings = (
   2. `$XDG_CONFIG_HOME/carapace/specs` (`~/.config/carapace/specs` on Unix; `%APPDATA%\carapace\specs` then `%LOCALAPPDATA%\carapace\specs` on Windows)
   3. Legacy cache fallback (`$XDG_CACHE_HOME/zpane/specs`, `~/.cache/zpane/specs`, or `%LOCALAPPDATA%\zpane\specs`)
 - **Carapace Bridge**: If [`carapace`](https://carapace.sh/) is installed on `PATH`, `zpane` queries `carapace <cmd> export` automatically whenever `--help`/`-h` parsing yields no entries.
-- **Project-Local Tasks**: When running inside a project directory, `zpane` automatically parses `package.json` (`npm run`, `pnpm`, `bun`), `justfile`/`.justfile` (`just`), `GNUmakefile`/`makefile`/`Makefile` (`make`), and `mise.toml`/`.mise.toml` (`mise run`) with zero subprocess spawning.
+- **Project-Local Tasks**: When running inside a project directory, `zpane` automatically parses `package.json` (`npm run`, `pnpm`, `bun`, `yarn`), `justfile`/`.justfile` (`just`), `GNUmakefile`/`makefile`/`Makefile` (`make`), `mise.toml`/`.mise.toml`/`.mise/config.toml`/`.config/mise.toml`/`.config/mise/config.toml` (`mise run`), `Taskfile.yml`/`Taskfile.yaml` (`task`), `deno.json`/`deno.jsonc` (`deno task`), and `.cargo/config.toml`/`.cargo/config` (`cargo` aliases) with zero subprocess spawning.
 
 ---
 
@@ -448,6 +465,7 @@ Run `zpane doctor` (or `zpane doctor --json` / `zpane --doctor --json`) for a st
 ```bash
 zpane doctor
 zpane doctor --json
+zpane doctor --strict
 ```
 
 ---
@@ -458,9 +476,9 @@ zpane doctor --json
 zpane - 3-pane Miller column command, parameter & variable explorer
 
 Usage: zpane [OPTIONS] [--] [INITIAL_TOKENS]...
-       zpane init <pwsh|zsh|bash|fish|nu> [--bind <CHORD> | --no-bind]
+       zpane init <pwsh|zsh|bash|fish|nu> [--bind <CHORD> | --no-bind] [--height <ROWS|PCT>]
        zpane inspect [--json] <CMD>...
-       zpane doctor [--json]
+       zpane doctor [--json] [--strict]
 
 Options:
       --initial <TEXT>       Seed the command builder with an existing command buffer
@@ -477,6 +495,7 @@ Options:
       --no-bind              Define the shell init widget/helper without registering a keybinding
       --inspect <CMD>        Inspect a command or subcommand chain non-interactively and exit
       --doctor               Print read-only environment, config, cache, spec & provider diagnostics and exit
+      --strict               Exit non-zero from `doctor` when config, cache, or spec errors are found
       --json                 Emit machine-readable JSON for non-interactive commands
       --sync-ps              Sync PowerShell cmdlet & parameter metadata (pwsh or powershell.exe) and exit
       --warm                 Sync PowerShell metadata (if available) + pre-warm CLI help cache and exit
