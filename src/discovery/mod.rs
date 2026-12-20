@@ -22,10 +22,10 @@ pub use context::detect_runtime_context;
 pub use doctor::{
     build_doctor_report, collect_doctor_report, format_doctor_human, CacheDiagnostics,
     CliCacheDiagnostics, ConfigDiagnosticEntry, ConfigDiagnostics, ConfigOverrides,
-    DialectDiagnostics, DoctorEnv, DoctorReport, HistoryDiagnostics, LoadedSpecDiagnostics,
-    ProjectTaskFileDiagnostics, ProviderAvailability, ProvidersDiagnostics,
-    PsMetadataCacheDiagnostics, RuntimeDiagnostics, SpecDirDiagnostics, SpecsDiagnostics,
-    UiDiagnostics,
+    DialectDiagnostics, DoctorEnv, DoctorReport, HistoryDiagnostics, InvalidSpecDiagnostics,
+    LoadedSpecDiagnostics, ProjectTaskFileDiagnostics, ProviderAvailability, ProvidersDiagnostics,
+    PsMetadataCacheDiagnostics, RuntimeDiagnostics, ShadowedSpecDiagnostics, SpecDirDiagnostics,
+    SpecsDiagnostics, UiDiagnostics,
 };
 pub use introspect::{
     clear_disk_cache, inspect_command_chain, inspect_command_chain_with, warm_cli_cache,

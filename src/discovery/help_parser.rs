@@ -706,11 +706,11 @@ pub(super) fn parse_cli_help(help_text: &str) -> Vec<Entry> {
 
     let re_sec_flag = cached_regex(
         &RE_SECTION_FLAG,
-        r"^\s{1,10}(?:(-[a-zA-Z0-9\?])(?:\s+(?:<[^>]+>|\[[^\]]+\]|\{[^}]+\}|[A-Za-z0-9_-]+)\s*(?:,|\|)|,?\s*(?:\||,)?)\s*)?(--(?:\[no-\])?[a-zA-Z0-9][a-zA-Z0-9_\.-]*|-[a-zA-Z0-9\?])(?:[ =]([^\s].*?)|(\[[^\]]+\]))?(?:\s{2,}|\t)(.+)$",
+        r"^\s{1,10}(?:(-[a-zA-Z0-9\?])(?:\s+(?:<[^>]+>|\[[^\]]+\]|\{[^}]+\}|[A-Za-z0-9_-]+)\s*(?:,|\|)|,?\s*(?:\||,)?)\s*)?(--(?:\[no-\])?[a-zA-Z0-9][a-zA-Z0-9_\.-]*|-[a-zA-Z][a-zA-Z0-9_\.-]*|-[a-zA-Z0-9\?])(?:[ =]([^\s].*?)|(\[[^\]]+\]))?(?:\s{2,}|\t)(.+)$",
     );
     let re_sec_flag_header = cached_regex(
         &RE_SECTION_FLAG_HEADER,
-        r"^\s{1,10}(?:(-[a-zA-Z0-9\?])(?:\s+(?:<[^>]+>|\[[^\]]+\]|\{[^}]+\}|[A-Za-z0-9_-]+)\s*(?:,|\|)|,?\s*(?:\||,)?)\s*)?(--(?:\[no-\])?[a-zA-Z0-9][a-zA-Z0-9_\.-]*|-[a-zA-Z0-9\?])(?: (<[^>]+>|\[[^\]]+\]|\{[^}]+\}|[A-Z][A-Z0-9_.-]*)|=([^\s]+)|(\[[^\]]+\]))?\s*$",
+        r"^\s{1,10}(?:(-[a-zA-Z0-9\?])(?:\s+(?:<[^>]+>|\[[^\]]+\]|\{[^}]+\}|[A-Za-z0-9_-]+)\s*(?:,|\|)|,?\s*(?:\||,)?)\s*)?(--(?:\[no-\])?[a-zA-Z0-9][a-zA-Z0-9_\.-]*|-[a-zA-Z][a-zA-Z0-9_\.-]*|-[a-zA-Z0-9\?])(?: (<[^>]+>|\[[^\]]+\]|\{[^}]+\}|[A-Z][A-Z0-9_.-]*|[a-z][a-z0-9_.-]*)|=([^\s]+)|(\[[^\]]+\]))?\s*$",
     );
 
     let bounded_help = truncate_utf8_prefix(help_text, MAX_HELP_BYTES);
@@ -955,7 +955,7 @@ pub(super) fn parse_cli_help(help_text: &str) -> Vec<Entry> {
         );
         let re_short = cached_regex(
             &RE_SHORT_FLAG_FALLBACK,
-            r"^\s{1,10}(-[a-zA-Z0-9\?])(?:\s+(<[^>]+>|\[[^\]]+\]))?\s{2,}(.+)$",
+            r"^\s{1,10}(-[a-zA-Z][a-zA-Z0-9_\.-]*|-[a-zA-Z0-9\?])(?:[ =](<[^>]+>|\[[^\]]+\]|\{[^}]+\}|[A-Za-z][A-Za-z0-9_.-]*))?(?:\s{2,}|\t)(.+)$",
         );
         let re_sub = cached_regex(
             &RE_SUBCMD_FALLBACK,
@@ -1003,7 +1003,7 @@ pub(super) fn parse_cli_help(help_text: &str) -> Vec<Entry> {
                         .as_bytes()
                         .get(1)
                         .is_some_and(|&b| b != b'-' && (b.is_ascii_alphanumeric() || b == b'?'))
-                    && has_two_adjacent_ws(trimmed)
+                    && (trimmed.contains('\t') || has_two_adjacent_ws(trimmed))
                 {
                     re_short.and_then(|re| re.captures(line))
                 } else {
@@ -1843,5 +1843,71 @@ Commands:
             .expect("typer --install-completion");
         assert_eq!(t_comp.kind, EntryKind::Param);
         assert!(t_comp.children.iter().any(|c| c.text == "fish"));
+    }
+
+    #[test]
+    fn test_parse_cli_help_supports_single_dash_multi_letter_flags_for_go_find_ffmpeg() {
+        // 1. Go `flag` / `go test` style inside a Flags/Options section
+        let go_help = r#"
+Options:
+  -race
+        enable data race detection
+  -count n
+        run each test and benchmark n times
+  -bench regexp
+        run only those benchmarks matching a regular expression
+  -v    verbose output
+  - not a bullet flag
+  -10   negative number should not parse as flag
+"#;
+        let go_items = parse_cli_help(go_help);
+        let race = go_items.iter().find(|i| i.text == "-race").expect("-race");
+        assert_eq!(race.kind, EntryKind::Flag);
+        assert!(race.desc.contains("data race detection"));
+
+        let count = go_items
+            .iter()
+            .find(|i| i.text == "-count")
+            .expect("-count");
+        assert_eq!(count.kind, EntryKind::Param);
+        assert!(count.desc.contains("n times"));
+
+        let bench = go_items
+            .iter()
+            .find(|i| i.text == "-bench")
+            .expect("-bench");
+        assert_eq!(bench.kind, EntryKind::Param);
+        assert!(bench.desc.contains("regular expression"));
+
+        assert!(go_items.iter().any(|i| i.text == "-v"));
+        assert!(!go_items.iter().any(|i| i.text == "-10"));
+        assert!(!go_items.iter().any(|i| i.text == "-"));
+
+        // 2. `find` and `ffmpeg` style (fallback without standard section headers)
+        let ffmpeg_find_help = r#"
+Hyper fast Audio and Video encoder
+  -version            show version
+  -vf filtergraph     set video filters
+  -codec codec        force codec
+  -name PATTERN       Base of file name matches shell pattern
+  -type c             File is of type c
+  -maxdepth N         Descend at most levels of directories
+  -10                 not a flag
+"#;
+        let ff_items = parse_cli_help(ffmpeg_find_help);
+        let version = ff_items
+            .iter()
+            .find(|i| i.text == "-version")
+            .expect("-version");
+        assert_eq!(version.kind, EntryKind::Flag);
+
+        for param_flag in ["-vf", "-codec", "-name", "-type", "-maxdepth"] {
+            let entry = ff_items
+                .iter()
+                .find(|i| i.text == param_flag)
+                .unwrap_or_else(|| panic!("missing {param_flag} in {ff_items:?}"));
+            assert_eq!(entry.kind, EntryKind::Param, "{param_flag} should be Param");
+        }
+        assert!(!ff_items.iter().any(|i| i.text == "-10"));
     }
 }
