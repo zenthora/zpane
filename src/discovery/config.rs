@@ -1,5 +1,9 @@
 use super::catalog::{cache_dir, non_empty_abs_env_path};
 use super::history::MAX_HISTORY_ITEMS;
+use super::toml_lite::{
+    has_balanced_delimiters, parse_section_header, parse_string_literal, parse_u64_strict,
+    split_dotted_key, split_key_value, strip_comment, take_string_literal, SectionHeader,
+};
 use crate::sanitize::sanitize_single_line;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::env;
@@ -247,6 +251,27 @@ pub enum BindableAction {
 }
 
 impl BindableAction {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::MoveUp => "move_up",
+            Self::MoveDown => "move_down",
+            Self::PageUp => "page_up",
+            Self::PageDown => "page_down",
+            Self::MoveHome => "move_home",
+            Self::MoveEnd => "move_end",
+            Self::StepRight => "step_right",
+            Self::StepLeft => "step_left",
+            Self::AcceptToken => "accept_token",
+            Self::Backspace => "backspace",
+            Self::ClearFilter => "clear_filter",
+            Self::ReloadCatalog => "reload_catalog",
+            Self::ToggleInspector => "toggle_inspector",
+            Self::ChainPipeline => "chain_pipeline",
+            Self::Confirm => "confirm",
+            Self::Cancel => "cancel",
+        }
+    }
+
     fn parse_key_name(key: &str) -> Option<Self> {
         match key {
             "move_up" | "up" => Some(Self::MoveUp),
@@ -280,7 +305,17 @@ pub struct KeyChord {
 impl KeyChord {
     /// Parses a human-readable key chord such as `"ctrl+n"`, `"alt+i"`, `"f1"`, or `"enter"`.
     pub fn parse(raw: &str) -> Option<Self> {
-        let trimmed = raw.trim();
+        if raw == " " {
+            return Some(Self {
+                code: KeyCode::Char(' '),
+                modifiers: KeyModifiers::NONE,
+            });
+        }
+        let trimmed = if raw.ends_with("+ ") {
+            raw.trim_start()
+        } else {
+            raw.trim()
+        };
         if trimmed.is_empty() {
             return None;
         }
@@ -314,9 +349,13 @@ impl KeyChord {
             }
         }
 
-        let key_trimmed = key_part.trim();
+        let key_trimmed = if key_part == " " {
+            " "
+        } else {
+            key_part.trim()
+        };
         let lower = key_trimmed.to_ascii_lowercase();
-        let code = match lower.as_str() {
+        let mut code = match lower.as_str() {
             "enter" | "return" => KeyCode::Enter,
             "esc" | "escape" => KeyCode::Esc,
             "tab" => KeyCode::Tab,
@@ -358,7 +397,49 @@ impl KeyChord {
             }
         };
 
+        if code == KeyCode::Tab && modifiers.contains(KeyModifiers::SHIFT) {
+            code = KeyCode::BackTab;
+            modifiers -= KeyModifiers::SHIFT;
+        } else if code == KeyCode::BackTab {
+            modifiers -= KeyModifiers::SHIFT;
+        }
+
         Some(Self { code, modifiers })
+    }
+}
+
+impl fmt::Display for KeyChord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.modifiers.contains(KeyModifiers::CONTROL) {
+            f.write_str("ctrl+")?;
+        }
+        if self.modifiers.contains(KeyModifiers::ALT) {
+            f.write_str("alt+")?;
+        }
+        if self.modifiers.contains(KeyModifiers::SHIFT) {
+            f.write_str("shift+")?;
+        }
+        match self.code {
+            KeyCode::Enter => f.write_str("enter"),
+            KeyCode::Esc => f.write_str("esc"),
+            KeyCode::Tab => f.write_str("tab"),
+            KeyCode::BackTab => f.write_str("backtab"),
+            KeyCode::Backspace => f.write_str("backspace"),
+            KeyCode::Char(' ') => f.write_str("space"),
+            KeyCode::Char(c) => write!(f, "{c}"),
+            KeyCode::Up => f.write_str("up"),
+            KeyCode::Down => f.write_str("down"),
+            KeyCode::Left => f.write_str("left"),
+            KeyCode::Right => f.write_str("right"),
+            KeyCode::Home => f.write_str("home"),
+            KeyCode::End => f.write_str("end"),
+            KeyCode::PageUp => f.write_str("pageup"),
+            KeyCode::PageDown => f.write_str("pagedown"),
+            KeyCode::Delete => f.write_str("delete"),
+            KeyCode::Insert => f.write_str("insert"),
+            KeyCode::F(n) => write!(f, "f{n}"),
+            other => write!(f, "{other:?}"),
+        }
     }
 }
 
@@ -368,14 +449,33 @@ pub struct KeybindingsConfig {
     pub bindings: Vec<(KeyChord, BindableAction)>,
 }
 
-fn normalize_chord_modifiers(code: KeyCode, modifiers: KeyModifiers) -> KeyModifiers {
-    match code {
-        // Shifted punctuation/symbols (such as `|`, `?`, `+`) already encode Shift in the char,
-        // while terminals vary on whether they also attach KeyModifiers::SHIFT.
-        KeyCode::Char(c) if !c.is_alphanumeric() && !c.is_whitespace() => {
-            modifiers - KeyModifiers::SHIFT
+fn normalize_tab_key(code: KeyCode, modifiers: KeyModifiers) -> (KeyCode, KeyModifiers) {
+    if (code == KeyCode::Tab && modifiers.contains(KeyModifiers::SHIFT)) || code == KeyCode::BackTab
+    {
+        (KeyCode::BackTab, modifiers - KeyModifiers::SHIFT)
+    } else {
+        (code, modifiers)
+    }
+}
+
+fn chord_matches_key(chord: KeyChord, key_code: KeyCode, key_mods: KeyModifiers) -> bool {
+    let (c_code, c_mods) = normalize_tab_key(chord.code, chord.modifiers);
+    let (k_code, k_mods) = normalize_tab_key(key_code, key_mods);
+    match c_code {
+        // Standalone `shift+a` produces `Char('A')`; terminals vary between SHIFT and NONE.
+        KeyCode::Char(c) if c.is_ascii_uppercase() && c_mods == KeyModifiers::SHIFT => {
+            k_code == c_code && matches!(k_mods, KeyModifiers::SHIFT | KeyModifiers::NONE)
         }
-        _ => modifiers,
+        // Only ignore terminal-attached SHIFT on shifted punctuation when the configured chord
+        // omitted SHIFT, keeping explicit chords such as `ctrl+shift+[` distinct from `ctrl+[`.
+        KeyCode::Char(c)
+            if !c.is_alphanumeric()
+                && !c.is_whitespace()
+                && !c_mods.contains(KeyModifiers::SHIFT) =>
+        {
+            k_code == c_code && (k_mods - KeyModifiers::SHIFT) == c_mods
+        }
+        _ => c_code == k_code && c_mods == k_mods,
     }
 }
 
@@ -396,14 +496,10 @@ impl KeybindingsConfig {
             }
             other => other,
         };
-        let norm_key_mods = normalize_chord_modifiers(norm_code, key.modifiers);
         self.bindings
             .iter()
             .rev()
-            .find(|(chord, _)| {
-                chord.code == norm_code
-                    && normalize_chord_modifiers(chord.code, chord.modifiers) == norm_key_mods
-            })
+            .find(|(chord, _)| chord_matches_key(*chord, norm_code, key.modifiers))
             .map(|(_, action)| *action)
     }
 }
@@ -496,26 +592,6 @@ pub fn config_path() -> PathBuf {
     )
 }
 
-fn strip_toml_comment(line: &str) -> &str {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    for (idx, ch) in line.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' if in_double => escaped = true,
-            '"' if !in_single => in_double = !in_double,
-            '\'' if !in_double => in_single = !in_single,
-            '#' if !in_single && !in_double => return &line[..idx],
-            _ => {}
-        }
-    }
-    line
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConfigSection {
     Root,
@@ -535,6 +611,15 @@ impl ConfigSection {
             Self::Unknown => "unknown section",
         }
     }
+
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "discovery" => Some(Self::Discovery),
+            "ui" => Some(Self::Ui),
+            "keybindings" => Some(Self::Keybindings),
+            _ => None,
+        }
+    }
 }
 
 fn push_diag(diags: &mut Vec<ConfigDiagnostic>, line: usize, message: impl Into<String>) {
@@ -548,116 +633,38 @@ fn push_diag(diags: &mut Vec<ConfigDiagnostic>, line: usize, message: impl Into<
     });
 }
 
-fn has_unquoted_equals(line: &str) -> bool {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    for ch in line.chars() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' if in_double => escaped = true,
-            '"' if !in_single => in_double = !in_double,
-            '\'' if !in_double => in_single = !in_single,
-            '=' if !in_single && !in_double => return true,
-            _ => {}
-        }
-    }
-    false
-}
-
 fn looks_like_section_header(line: &str) -> bool {
     line.starts_with('[')
-        && !line.starts_with("[\"")
-        && !line.starts_with("['")
         && !line.starts_with("[]")
-        && line
-            .chars()
-            .nth(1)
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '[')
+        && parse_section_header(line).is_ok()
+        && split_key_value(line).is_none()
 }
 
 fn parse_toml_string_literal(raw: &str) -> Result<String, &'static str> {
-    let trimmed = raw.trim();
-    let mut chars = trimmed.chars();
-    let Some(quote @ ('"' | '\'')) = chars.next() else {
-        return Err("expected quoted string literal");
-    };
-    let mut val = String::new();
-    let mut escaped = false;
-    let mut closed = false;
-    for ch in chars.by_ref() {
-        if escaped {
-            let decoded = match ch {
-                'n' => '\n',
-                'r' => '\r',
-                't' => '\t',
-                other => other,
-            };
-            val.push(decoded);
-            escaped = false;
-        } else if ch == '\\' && quote == '"' {
-            escaped = true;
-        } else if ch == quote {
-            closed = true;
-            break;
-        } else {
-            val.push(ch);
-        }
-    }
-    if !closed {
-        return Err("unclosed string literal");
-    }
-    if !chars.as_str().trim().is_empty() {
-        return Err("unexpected trailing characters after string literal");
-    }
-    Ok(sanitize_single_line(val.trim()).into_owned())
+    let val = parse_string_literal(raw)?;
+    Ok(sanitize_single_line(&val).into_owned())
 }
 
-fn parse_toml_string_array_checked(raw: &str) -> Result<Vec<String>, &'static str> {
+fn parse_toml_string_array_checked(raw: &str) -> Result<(Vec<String>, bool), &'static str> {
     let trimmed = raw.trim();
     let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
         return Err("expected array enclosed in `[...]`");
     };
     let mut out = Vec::new();
+    let mut truncated = false;
     let mut rest = inner.trim();
     while !rest.is_empty() {
-        let Some(quote @ ('"' | '\'')) = rest.chars().next() else {
-            return Err("expected quoted string element inside array");
-        };
-        rest = &rest[1..];
-        let mut val = String::new();
-        let mut escaped = false;
-        let mut end_idx = None;
-        for (idx, ch) in rest.char_indices() {
-            if escaped {
-                let decoded = match ch {
-                    'n' => '\n',
-                    'r' => '\r',
-                    't' => '\t',
-                    other => other,
-                };
-                val.push(decoded);
-                escaped = false;
-            } else if ch == '\\' && quote == '"' {
-                escaped = true;
-            } else if ch == quote {
-                end_idx = Some(idx);
-                break;
+        let (val, after) =
+            take_string_literal(rest).map_err(|_| "expected quoted string element inside array")?;
+        let sanitized = sanitize_single_line(val.trim());
+        if !sanitized.is_empty() {
+            if out.len() < MAX_CONFIG_ARRAY_ITEMS {
+                out.push(sanitized.into_owned());
             } else {
-                val.push(ch);
+                truncated = true;
             }
         }
-        let Some(close_idx) = end_idx else {
-            return Err("unclosed string inside array");
-        };
-        let sanitized = sanitize_single_line(val.trim());
-        if !sanitized.is_empty() && out.len() < MAX_CONFIG_ARRAY_ITEMS {
-            out.push(sanitized.into_owned());
-        }
-        rest = rest[close_idx + 1..].trim();
+        rest = after.trim();
         if rest.is_empty() {
             break;
         }
@@ -666,39 +673,15 @@ fn parse_toml_string_array_checked(raw: &str) -> Result<Vec<String>, &'static st
         };
         rest = after_comma.trim();
     }
-    Ok(out)
+    Ok((out, truncated))
 }
 
 fn parse_toml_usize(raw: &str) -> Option<usize> {
-    let raw_num = raw.trim();
-    if raw_num.is_empty() {
-        return None;
-    }
-    if !raw_num.starts_with('_') && !raw_num.ends_with('_') && !raw_num.contains("__") {
-        if raw_num.contains('_') {
-            raw_num.replace('_', "").parse::<usize>().ok()
-        } else {
-            raw_num.parse::<usize>().ok()
-        }
-    } else {
-        None
-    }
+    usize::try_from(parse_u64_strict(raw)?).ok()
 }
 
 fn parse_toml_u64(raw: &str) -> Option<u64> {
-    let raw_num = raw.trim();
-    if raw_num.is_empty() {
-        return None;
-    }
-    if !raw_num.starts_with('_') && !raw_num.ends_with('_') && !raw_num.contains("__") {
-        if raw_num.contains('_') {
-            raw_num.replace('_', "").parse::<u64>().ok()
-        } else {
-            raw_num.parse::<u64>().ok()
-        }
-    } else {
-        None
-    }
+    parse_u64_strict(raw)
 }
 
 fn parse_toml_bool(raw: &str) -> Option<bool> {
@@ -709,16 +692,43 @@ fn parse_toml_bool(raw: &str) -> Option<bool> {
     }
 }
 
-fn parse_keybinding_chords(raw: &str) -> Result<Vec<KeyChord>, String> {
+fn parse_keybinding_chords(raw: &str) -> Result<(Vec<KeyChord>, bool), String> {
     let trimmed = raw.trim();
-    let items = if trimmed.starts_with('[') {
-        parse_toml_string_array_checked(trimmed).map_err(str::to_string)?
+    let (items, truncated) = if trimmed.starts_with('[') {
+        let inner = trimmed
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .ok_or_else(|| "expected array enclosed in `[...]`".to_string())?;
+        let mut items = Vec::new();
+        let mut trunc = false;
+        let mut rest = inner.trim();
+        while !rest.is_empty() {
+            let (val, after) = take_string_literal(rest)
+                .map_err(|_| "expected quoted string element inside array".to_string())?;
+            let sanitized = sanitize_single_line(&val);
+            if !sanitized.is_empty() {
+                if items.len() < MAX_CONFIG_ARRAY_ITEMS {
+                    items.push(sanitized.into_owned());
+                } else {
+                    trunc = true;
+                }
+            }
+            rest = after.trim();
+            if rest.is_empty() {
+                break;
+            }
+            rest = rest
+                .strip_prefix(',')
+                .ok_or_else(|| "expected `,` between array items".to_string())?
+                .trim();
+        }
+        (items, trunc)
     } else {
         let single = parse_toml_string_literal(trimmed).map_err(str::to_string)?;
         if single.is_empty() {
             return Err("keybinding chord must not be empty".to_string());
         }
-        vec![single]
+        (vec![single], false)
     };
     let mut chords = Vec::with_capacity(items.len());
     for item in items {
@@ -727,7 +737,7 @@ fn parse_keybinding_chords(raw: &str) -> Result<Vec<KeyChord>, String> {
         };
         chords.push(chord);
     }
-    Ok(chords)
+    Ok((chords, truncated))
 }
 
 fn apply_config_entry(
@@ -750,9 +760,18 @@ fn apply_config_entry(
                 return;
             };
             match parse_keybinding_chords(val) {
-                Ok(chords) => {
+                Ok((chords, truncated)) => {
                     for chord in chords {
                         cfg.keybindings.bindings.push((chord, action));
+                    }
+                    if truncated {
+                        push_diag(
+                            diags,
+                            line_no,
+                            format!(
+                                "Array for keybinding '{key}' exceeded {MAX_CONFIG_ARRAY_ITEMS} items; truncated"
+                            ),
+                        );
                     }
                 }
                 Err(err) => {
@@ -765,7 +784,18 @@ fn apply_config_entry(
             let allow_ui = matches!(section, ConfigSection::Root | ConfigSection::Ui);
             match key {
                 "priority_tools" if allow_discovery => match parse_toml_string_array_checked(val) {
-                    Ok(items) => cfg.priority_tools = items,
+                    Ok((items, truncated)) => {
+                        cfg.priority_tools = items;
+                        if truncated {
+                            push_diag(
+                                diags,
+                                line_no,
+                                format!(
+                                    "Array for 'priority_tools' exceeded {MAX_CONFIG_ARRAY_ITEMS} items; truncated"
+                                ),
+                            );
+                        }
+                    }
                     Err(err) => push_diag(
                         diags,
                         line_no,
@@ -773,7 +803,18 @@ fn apply_config_entry(
                     ),
                 },
                 "disabled_tools" if allow_discovery => match parse_toml_string_array_checked(val) {
-                    Ok(items) => cfg.disabled_tools = items,
+                    Ok((items, truncated)) => {
+                        cfg.disabled_tools = items;
+                        if truncated {
+                            push_diag(
+                                diags,
+                                line_no,
+                                format!(
+                                    "Array for 'disabled_tools' exceeded {MAX_CONFIG_ARRAY_ITEMS} items; truncated"
+                                ),
+                            );
+                        }
+                    }
                     Err(err) => push_diag(
                         diags,
                         line_no,
@@ -781,7 +822,19 @@ fn apply_config_entry(
                     ),
                 },
                 "history_limit" if allow_discovery => match parse_toml_usize(val) {
-                    Some(limit) => cfg.history_limit = Some(limit.min(MAX_HISTORY_ITEMS)),
+                    Some(limit) => {
+                        let clamped = limit.min(MAX_HISTORY_ITEMS);
+                        cfg.history_limit = Some(clamped);
+                        if clamped != limit {
+                            push_diag(
+                                diags,
+                                line_no,
+                                format!(
+                                    "Value for 'history_limit' ({limit}) exceeded maximum ({MAX_HISTORY_ITEMS}); clamped to {clamped}"
+                                ),
+                            );
+                        }
+                    }
                     None => push_diag(
                         diags,
                         line_no,
@@ -940,42 +993,68 @@ pub fn parse_user_config_toml_with_diagnostics(raw: &str) -> (UserConfig, Vec<Co
     let mut lines = raw
         .lines()
         .enumerate()
-        .map(|(idx, line)| (idx + 1, strip_toml_comment(line).trim()))
+        .map(|(idx, line)| (idx + 1, strip_comment(line).trim()))
         .filter(|(_, line)| !line.is_empty())
         .peekable();
 
     let mut section = ConfigSection::Root;
     let mut array_buf = String::new();
+    let mut min_height_line: Option<usize> = None;
 
     while let Some((line_no, line)) = lines.next() {
         if line.starts_with('[') {
-            if let Some(section_name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                let trimmed_name = section_name.trim();
-                section = match trimmed_name {
-                    "discovery" => ConfigSection::Discovery,
-                    "ui" => ConfigSection::Ui,
-                    "keybindings" => ConfigSection::Keybindings,
-                    _ => {
+            match parse_section_header(line) {
+                Ok(SectionHeader::Table(raw_name)) => match split_dotted_key(raw_name) {
+                    Ok(segs) if segs.len() == 1 => {
+                        if let Some(sec) = ConfigSection::from_name(&segs[0]) {
+                            section = sec;
+                        } else {
+                            push_diag(
+                                &mut diags,
+                                line_no,
+                                format!("Unknown section '[{}]'", segs[0]),
+                            );
+                            section = ConfigSection::Unknown;
+                        }
+                    }
+                    Ok(segs) => {
                         push_diag(
                             &mut diags,
                             line_no,
-                            format!("Unknown section '[{trimmed_name}]'"),
+                            format!("Unknown section '[{}]'", segs.join(".")),
                         );
-                        ConfigSection::Unknown
+                        section = ConfigSection::Unknown;
                     }
-                };
-            } else {
-                push_diag(
-                    &mut diags,
-                    line_no,
-                    format!("Malformed section header '{line}'"),
-                );
-                section = ConfigSection::Unknown;
+                    Err(err) => {
+                        push_diag(
+                            &mut diags,
+                            line_no,
+                            format!("Malformed section header '{line}': {err}"),
+                        );
+                        section = ConfigSection::Unknown;
+                    }
+                },
+                Ok(SectionHeader::ArrayOfTables(raw_name)) => {
+                    push_diag(
+                        &mut diags,
+                        line_no,
+                        format!("Unsupported array-of-tables section '[[{raw_name}]]'"),
+                    );
+                    section = ConfigSection::Unknown;
+                }
+                Err(_) => {
+                    push_diag(
+                        &mut diags,
+                        line_no,
+                        format!("Malformed section header '{line}'"),
+                    );
+                    section = ConfigSection::Unknown;
+                }
             }
             continue;
         }
 
-        let Some((key_raw, val_raw)) = line.split_once('=') else {
+        let Some((key_raw, val_start)) = split_key_value(line) else {
             if section != ConfigSection::Unknown {
                 push_diag(
                     &mut diags,
@@ -986,25 +1065,68 @@ pub fn parse_user_config_toml_with_diagnostics(raw: &str) -> (UserConfig, Vec<Co
             continue;
         };
 
-        let key = key_raw.trim();
-        if key.is_empty() {
+        if key_raw.is_empty() {
             push_diag(&mut diags, line_no, "Missing key before `=`");
             continue;
         }
-        let val_start = val_raw.trim();
+        let key_segs = match split_dotted_key(key_raw) {
+            Ok(segs) => segs,
+            Err(err) => {
+                if section != ConfigSection::Unknown {
+                    push_diag(
+                        &mut diags,
+                        line_no,
+                        format!("Invalid key '{key_raw}': {err}"),
+                    );
+                }
+                continue;
+            }
+        };
+        let (target_section, key) = if key_segs.len() == 1 {
+            (section, key_segs[0].as_str())
+        } else if key_segs.len() == 2 && section == ConfigSection::Root {
+            if let Some(sec) = ConfigSection::from_name(&key_segs[0]) {
+                (sec, key_segs[1].as_str())
+            } else {
+                push_diag(
+                    &mut diags,
+                    line_no,
+                    format!(
+                        "Unknown key '{}' in {}",
+                        key_segs.join("."),
+                        section.label()
+                    ),
+                );
+                continue;
+            }
+        } else {
+            if section != ConfigSection::Unknown {
+                push_diag(
+                    &mut diags,
+                    line_no,
+                    format!(
+                        "Unknown key '{}' in {}",
+                        key_segs.join("."),
+                        section.label()
+                    ),
+                );
+            }
+            continue;
+        };
 
-        if val_start.starts_with('[') && !val_start.ends_with(']') {
+        let val_owned;
+        let val_effective = if val_start.starts_with('[') && !has_balanced_delimiters(val_start) {
             array_buf.clear();
             array_buf.push_str(val_start);
             let mut closed = false;
             while let Some(&(_, next_line)) = lines.peek() {
-                if looks_like_section_header(next_line) || has_unquoted_equals(next_line) {
+                if looks_like_section_header(next_line) || split_key_value(next_line).is_some() {
                     break;
                 }
                 let (_, consumed) = lines.next().expect("peeked line exists");
                 array_buf.push(' ');
                 array_buf.push_str(consumed);
-                if consumed.ends_with(']') {
+                if has_balanced_delimiters(&array_buf) {
                     closed = true;
                     break;
                 }
@@ -1017,9 +1139,33 @@ pub fn parse_user_config_toml_with_diagnostics(raw: &str) -> (UserConfig, Vec<Co
                 );
                 continue;
             }
-            apply_config_entry(&mut cfg, section, key, &array_buf, line_no, &mut diags);
+            val_owned = array_buf.clone();
+            val_owned.as_str()
         } else {
-            apply_config_entry(&mut cfg, section, key, val_start, line_no, &mut diags);
+            val_start
+        };
+
+        let prev_min_height = cfg.ui.min_height;
+        apply_config_entry(
+            &mut cfg,
+            target_section,
+            key,
+            val_effective,
+            line_no,
+            &mut diags,
+        );
+        if key == "min_height" && cfg.ui.min_height != prev_min_height {
+            min_height_line = Some(line_no);
+        }
+    }
+
+    if let (Some(min_h), Some(HeightSpec::Rows(rows))) = (cfg.ui.min_height, cfg.ui.height) {
+        if min_h > rows {
+            push_diag(
+                &mut diags,
+                min_height_line.unwrap_or(0),
+                format!("Value for 'min_height' ({min_h}) exceeds configured 'height' ({rows})"),
+            );
         }
     }
 
@@ -1031,20 +1177,46 @@ pub fn parse_user_config_toml(raw: &str) -> UserConfig {
     parse_user_config_toml_with_diagnostics(raw).0
 }
 
-pub(super) fn load_user_config_from_path_with_diagnostics(
+/// Filesystem classification returned alongside parsed configuration and diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ConfigFileStatus {
+    Missing,
+    BrokenSymlink,
+    NotAFile,
+    Readable,
+    Unreadable,
+}
+
+pub(super) fn load_user_config_with_status_from_path(
     path: &Path,
-) -> (UserConfig, Vec<ConfigDiagnostic>) {
+) -> (ConfigFileStatus, UserConfig, Vec<ConfigDiagnostic>) {
     let mut diags = Vec::new();
     let pre = match fs::metadata(path) {
         Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return (UserConfig::default(), diags),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if let Ok(sym_meta) = fs::symlink_metadata(path) {
+                if sym_meta.file_type().is_symlink() {
+                    push_diag(
+                        &mut diags,
+                        0,
+                        format!("Config path '{}' is a broken symlink", path.display()),
+                    );
+                    return (
+                        ConfigFileStatus::BrokenSymlink,
+                        UserConfig::default(),
+                        diags,
+                    );
+                }
+            }
+            return (ConfigFileStatus::Missing, UserConfig::default(), diags);
+        }
         Err(e) => {
             push_diag(
                 &mut diags,
                 0,
                 format!("Failed to inspect config '{}': {e}", path.display()),
             );
-            return (UserConfig::default(), diags);
+            return (ConfigFileStatus::Unreadable, UserConfig::default(), diags);
         }
     };
     if !pre.file_type().is_file() {
@@ -1053,7 +1225,7 @@ pub(super) fn load_user_config_from_path_with_diagnostics(
             0,
             format!("Config path '{}' is not a regular file", path.display()),
         );
-        return (UserConfig::default(), diags);
+        return (ConfigFileStatus::NotAFile, UserConfig::default(), diags);
     }
     if pre.len() > MAX_CONFIG_BYTES {
         push_diag(
@@ -1064,7 +1236,7 @@ pub(super) fn load_user_config_from_path_with_diagnostics(
                 path.display()
             ),
         );
-        return (UserConfig::default(), diags);
+        return (ConfigFileStatus::Unreadable, UserConfig::default(), diags);
     }
     let file = match fs::File::open(path) {
         Ok(f) => f,
@@ -1074,7 +1246,7 @@ pub(super) fn load_user_config_from_path_with_diagnostics(
                 0,
                 format!("Failed to open config '{}': {e}", path.display()),
             );
-            return (UserConfig::default(), diags);
+            return (ConfigFileStatus::Unreadable, UserConfig::default(), diags);
         }
     };
     let meta = match file.metadata() {
@@ -1085,7 +1257,7 @@ pub(super) fn load_user_config_from_path_with_diagnostics(
                 0,
                 format!("Failed to inspect open config '{}': {e}", path.display()),
             );
-            return (UserConfig::default(), diags);
+            return (ConfigFileStatus::Unreadable, UserConfig::default(), diags);
         }
     };
     if !meta.file_type().is_file() || meta.len() > MAX_CONFIG_BYTES {
@@ -1097,7 +1269,7 @@ pub(super) fn load_user_config_from_path_with_diagnostics(
                 path.display()
             ),
         );
-        return (UserConfig::default(), diags);
+        return (ConfigFileStatus::Unreadable, UserConfig::default(), diags);
     }
     let mut buf = Vec::with_capacity(meta.len().min(65_536) as usize);
     if let Err(e) = file
@@ -1109,7 +1281,7 @@ pub(super) fn load_user_config_from_path_with_diagnostics(
             0,
             format!("Failed to read config '{}': {e}", path.display()),
         );
-        return (UserConfig::default(), diags);
+        return (ConfigFileStatus::Unreadable, UserConfig::default(), diags);
     }
     if (buf.len() as u64) > MAX_CONFIG_BYTES {
         push_diag(
@@ -1120,7 +1292,7 @@ pub(super) fn load_user_config_from_path_with_diagnostics(
                 path.display()
             ),
         );
-        return (UserConfig::default(), diags);
+        return (ConfigFileStatus::Unreadable, UserConfig::default(), diags);
     }
     let raw = match String::from_utf8(buf) {
         Ok(s) => s,
@@ -1130,10 +1302,18 @@ pub(super) fn load_user_config_from_path_with_diagnostics(
                 0,
                 format!("Config '{}' contains invalid UTF-8: {e}", path.display()),
             );
-            return (UserConfig::default(), diags);
+            return (ConfigFileStatus::Unreadable, UserConfig::default(), diags);
         }
     };
-    parse_user_config_toml_with_diagnostics(&raw)
+    let (cfg, parsed_diags) = parse_user_config_toml_with_diagnostics(&raw);
+    (ConfigFileStatus::Readable, cfg, parsed_diags)
+}
+
+pub(super) fn load_user_config_from_path_with_diagnostics(
+    path: &Path,
+) -> (UserConfig, Vec<ConfigDiagnostic>) {
+    let (_, cfg, diags) = load_user_config_with_status_from_path(path);
+    (cfg, diags)
 }
 
 /// Loads and parses the user configuration file from [`config_path`], returning defaults plus
@@ -1649,5 +1829,100 @@ accept_token = "shift+space"
                 .resolve(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)),
             None
         );
+    }
+
+    #[test]
+    fn test_config_keybinding_edge_cases_quoted_headers_balanced_arrays_and_diagnostics() {
+        let raw = r#"
+['ui']
+"theme" = "light"
+height = 14
+min_height = 20
+
+[discovery]
+history_limit = 999999
+priority_tools = ["a"] junk
+
+[keybindings]
+move_up = "shift+tab"
+move_down = "shift+a"
+accept_token = " "
+clear_filter = "ctrl+ "
+toggle_inspector = "ctrl+shift+["
+"#;
+        let (cfg, diags) = parse_user_config_toml_with_diagnostics(raw);
+        assert_eq!(cfg.ui.theme, ThemePreset::Light);
+        assert_eq!(cfg.history_limit, Some(MAX_HISTORY_ITEMS));
+        assert!(cfg.priority_tools.is_empty());
+
+        // (Tab, SHIFT) and BackTab both match `shift+tab`
+        assert_eq!(
+            cfg.keybindings
+                .resolve(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT)),
+            Some(BindableAction::MoveUp)
+        );
+        assert_eq!(
+            cfg.keybindings
+                .resolve(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE)),
+            Some(BindableAction::MoveUp)
+        );
+        assert_eq!(
+            cfg.keybindings
+                .resolve(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)),
+            Some(BindableAction::MoveUp)
+        );
+        // `shift+a` matches both (Char('A'), SHIFT) and (Char('A'), NONE)
+        assert_eq!(
+            cfg.keybindings
+                .resolve(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT)),
+            Some(BindableAction::MoveDown)
+        );
+        assert_eq!(
+            cfg.keybindings
+                .resolve(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::NONE)),
+            Some(BindableAction::MoveDown)
+        );
+        // Literal space and ctrl+space preserved
+        assert_eq!(
+            cfg.keybindings
+                .resolve(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)),
+            Some(BindableAction::AcceptToken)
+        );
+        assert_eq!(
+            cfg.keybindings
+                .resolve(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL)),
+            Some(BindableAction::ClearFilter)
+        );
+        // Explicit SHIFT in `ctrl+shift+[` must NOT match `ctrl+[`
+        assert_eq!(
+            cfg.keybindings
+                .resolve(KeyEvent::new(KeyCode::Char('['), KeyModifiers::CONTROL)),
+            None
+        );
+        assert_eq!(
+            cfg.keybindings.resolve(KeyEvent::new(
+                KeyCode::Char('['),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT
+            )),
+            Some(BindableAction::ToggleInspector)
+        );
+
+        let msgs: Vec<String> = diags.iter().map(ToString::to_string).collect();
+        assert!(
+            msgs.iter().any(|m| m.contains("history_limit")),
+            "expected clamped history_limit diag: {msgs:?}"
+        );
+        assert!(
+            msgs.iter()
+                .any(|m| m.contains("min_height") && m.contains("height")),
+            "expected min_height > height diag: {msgs:?}"
+        );
+        assert!(
+            msgs.iter().any(|m| m.contains("priority_tools")),
+            "expected trailing junk array diag: {msgs:?}"
+        );
+        // Plus `+_10` rejected by strict parser
+        let (_, sign_diags) = parse_user_config_toml_with_diagnostics("history_limit = +_10\n");
+        assert_eq!(sign_diags.len(), 1);
     }
 }

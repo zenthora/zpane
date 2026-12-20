@@ -1,15 +1,16 @@
 use super::catalog::{
-    cache_dir_from, list_spec_files_in_dir, non_empty_abs_env_path, read_bounded_bytes,
-    ShellDialect, MAX_SPEC_FILES,
+    cache_dir_from, list_spec_files_in_dir, non_empty_abs_env_path, ShellDialect, MAX_SPEC_FILES,
 };
-use super::config::{config_path_from, load_user_config_from_path_with_diagnostics};
+use super::config::{config_path_from, load_user_config_with_status_from_path, ConfigFileStatus};
 use super::context::detect_git_context_in;
 use super::history::detect_shell_history_with_source_from;
 use super::introspect::{
     cli_cache_path_in, count_cli_cache_entries_from_bytes, find_executable_in_path,
     MAX_CLI_CACHE_BYTES,
 };
-use super::powershell::{count_ps_metadata_commands, MAX_PS_METADATA_BYTES};
+use super::powershell::{
+    count_ps_metadata_commands, resolve_powershell_executable_with, MAX_PS_METADATA_BYTES,
+};
 use super::project_tasks::detect_project_task_files;
 use super::specs::{parse_spec_str, spec_search_dirs_from, SpecDirEnv};
 use crate::sanitize::strip_escapes_and_controls_into;
@@ -18,9 +19,11 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+
+const DOCTOR_SCHEMA_VERSION: u32 = 1;
 
 const DEFAULT_HISTORY_LIMIT: usize = 15;
 
@@ -82,6 +85,7 @@ impl DoctorEnv {
 /// Complete read-only diagnostic report produced by `zpane doctor [--json]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DoctorReport {
+    pub schema_version: u32,
     pub version: String,
     pub dialect: DialectDiagnostics,
     pub config: ConfigDiagnostics,
@@ -132,6 +136,7 @@ pub struct ConfigOverrides {
     pub sync_profile: bool,
     pub ui: UiDiagnostics,
     pub keybindings_count: usize,
+    pub keybindings: Vec<String>,
 }
 
 /// Resolved `config.toml` location, parse status, diagnostics, and active overrides.
@@ -213,6 +218,7 @@ pub struct SpecsDiagnostics {
     pub loaded_files: Vec<LoadedSpecDiagnostics>,
     pub shadowed_files: Vec<ShadowedSpecDiagnostics>,
     pub invalid_files: Vec<InvalidSpecDiagnostics>,
+    pub truncated: bool,
 }
 
 /// Availability and resolved binary path of one external provider.
@@ -270,135 +276,136 @@ fn file_age_seconds(meta: &fs::Metadata, now: SystemTime) -> Option<u64> {
     Some(now.duration_since(modified).unwrap_or_default().as_secs())
 }
 
-fn inspect_ps_metadata_cache(path: &Path, now: SystemTime) -> PsMetadataCacheDiagnostics {
+struct JsonCacheInspection {
+    path: String,
+    exists: bool,
+    status: String,
+    count: Option<usize>,
+    age_seconds: Option<u64>,
+}
+
+fn inspect_json_cache_file<F>(
+    path: &Path,
+    max_bytes: u64,
+    now: SystemTime,
+    count_fn: F,
+) -> JsonCacheInspection
+where
+    F: FnOnce(&[u8]) -> Result<usize, ()>,
+{
     let clean_path = sanitize_path(path);
-    match fs::metadata(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => PsMetadataCacheDiagnostics {
+    let meta = match fs::metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return JsonCacheInspection {
+                path: clean_path,
+                exists: false,
+                status: "missing".to_string(),
+                count: None,
+                age_seconds: None,
+            };
+        }
+        Err(_) => {
+            return JsonCacheInspection {
+                path: clean_path,
+                exists: true,
+                status: "unreadable".to_string(),
+                count: None,
+                age_seconds: None,
+            };
+        }
+        Ok(m) => m,
+    };
+
+    let age_seconds = file_age_seconds(&meta, now);
+    if !meta.file_type().is_file() {
+        return JsonCacheInspection {
             path: clean_path,
-            exists: false,
-            status: "missing".to_string(),
-            command_count: None,
-            age_seconds: None,
-        },
-        Err(_) => PsMetadataCacheDiagnostics {
+            exists: true,
+            status: "not_a_file".to_string(),
+            count: None,
+            age_seconds,
+        };
+    }
+    if meta.len() > max_bytes {
+        return JsonCacheInspection {
+            path: clean_path,
+            exists: true,
+            status: "oversized".to_string(),
+            count: None,
+            age_seconds,
+        };
+    }
+    let Ok(file) = fs::File::open(path) else {
+        return JsonCacheInspection {
             path: clean_path,
             exists: true,
             status: "unreadable".to_string(),
-            command_count: None,
-            age_seconds: None,
+            count: None,
+            age_seconds,
+        };
+    };
+    let mut bytes = Vec::with_capacity(meta.len().min(65_536) as usize);
+    if file
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return JsonCacheInspection {
+            path: clean_path,
+            exists: true,
+            status: "unreadable".to_string(),
+            count: None,
+            age_seconds,
+        };
+    }
+    if (bytes.len() as u64) > max_bytes {
+        return JsonCacheInspection {
+            path: clean_path,
+            exists: true,
+            status: "oversized".to_string(),
+            count: None,
+            age_seconds,
+        };
+    }
+    match count_fn(&bytes) {
+        Ok(count) => JsonCacheInspection {
+            path: clean_path,
+            exists: true,
+            status: "ok".to_string(),
+            count: Some(count),
+            age_seconds,
         },
-        Ok(meta) => {
-            let age_seconds = file_age_seconds(&meta, now);
-            if !meta.file_type().is_file() {
-                return PsMetadataCacheDiagnostics {
-                    path: clean_path,
-                    exists: true,
-                    status: "unreadable".to_string(),
-                    command_count: None,
-                    age_seconds,
-                };
-            }
-            if meta.len() > MAX_PS_METADATA_BYTES {
-                return PsMetadataCacheDiagnostics {
-                    path: clean_path,
-                    exists: true,
-                    status: "oversized".to_string(),
-                    command_count: None,
-                    age_seconds,
-                };
-            }
-            let Some(bytes) = read_bounded_bytes(path, MAX_PS_METADATA_BYTES) else {
-                return PsMetadataCacheDiagnostics {
-                    path: clean_path,
-                    exists: true,
-                    status: "unreadable".to_string(),
-                    command_count: None,
-                    age_seconds,
-                };
-            };
-            match count_ps_metadata_commands(&bytes) {
-                Ok(count) => PsMetadataCacheDiagnostics {
-                    path: clean_path,
-                    exists: true,
-                    status: "ok".to_string(),
-                    command_count: Some(count),
-                    age_seconds,
-                },
-                Err(()) => PsMetadataCacheDiagnostics {
-                    path: clean_path,
-                    exists: true,
-                    status: "invalid".to_string(),
-                    command_count: None,
-                    age_seconds,
-                },
-            }
-        }
+        Err(()) => JsonCacheInspection {
+            path: clean_path,
+            exists: true,
+            status: "invalid".to_string(),
+            count: None,
+            age_seconds,
+        },
+    }
+}
+
+fn inspect_ps_metadata_cache(path: &Path, now: SystemTime) -> PsMetadataCacheDiagnostics {
+    let r = inspect_json_cache_file(path, MAX_PS_METADATA_BYTES, now, count_ps_metadata_commands);
+    PsMetadataCacheDiagnostics {
+        path: r.path,
+        exists: r.exists,
+        status: r.status,
+        command_count: r.count,
+        age_seconds: r.age_seconds,
     }
 }
 
 fn inspect_cli_cache(path: &Path, dialect: ShellDialect, now: SystemTime) -> CliCacheDiagnostics {
-    let clean_path = sanitize_path(path);
-    match fs::metadata(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => CliCacheDiagnostics {
-            path: clean_path,
-            exists: false,
-            status: "missing".to_string(),
-            entry_count: None,
-            age_seconds: None,
-        },
-        Err(_) => CliCacheDiagnostics {
-            path: clean_path,
-            exists: true,
-            status: "unreadable".to_string(),
-            entry_count: None,
-            age_seconds: None,
-        },
-        Ok(meta) => {
-            let age_seconds = file_age_seconds(&meta, now);
-            if !meta.file_type().is_file() {
-                return CliCacheDiagnostics {
-                    path: clean_path,
-                    exists: true,
-                    status: "unreadable".to_string(),
-                    entry_count: None,
-                    age_seconds,
-                };
-            }
-            if meta.len() > MAX_CLI_CACHE_BYTES {
-                return CliCacheDiagnostics {
-                    path: clean_path,
-                    exists: true,
-                    status: "oversized".to_string(),
-                    entry_count: None,
-                    age_seconds,
-                };
-            }
-            let Some(bytes) = read_bounded_bytes(path, MAX_CLI_CACHE_BYTES) else {
-                return CliCacheDiagnostics {
-                    path: clean_path,
-                    exists: true,
-                    status: "unreadable".to_string(),
-                    entry_count: None,
-                    age_seconds,
-                };
-            };
-            match count_cli_cache_entries_from_bytes(&bytes, dialect) {
-                Ok(count) => CliCacheDiagnostics {
-                    path: clean_path,
-                    exists: true,
-                    status: "ok".to_string(),
-                    entry_count: Some(count),
-                    age_seconds,
-                },
-                Err(()) => CliCacheDiagnostics {
-                    path: clean_path,
-                    exists: true,
-                    status: "invalid".to_string(),
-                    entry_count: None,
-                    age_seconds,
-                },
-            }
-        }
+    let r = inspect_json_cache_file(path, MAX_CLI_CACHE_BYTES, now, |bytes| {
+        count_cli_cache_entries_from_bytes(bytes, dialect)
+    });
+    CliCacheDiagnostics {
+        path: r.path,
+        exists: r.exists,
+        status: r.status,
+        entry_count: r.count,
+        age_seconds: r.age_seconds,
     }
 }
 
@@ -410,14 +417,42 @@ fn inspect_specs(search_dirs: &[PathBuf]) -> SpecsDiagnostics {
     let mut active_by_cmd: HashMap<String, String> = HashMap::new();
     let mut seen_canon_dirs = HashSet::new();
     let mut total_scanned = 0usize;
+    let mut truncated = false;
 
     for dir in search_dirs {
-        let exists = fs::metadata(dir).is_ok_and(|m| m.is_dir());
+        let dir_meta = fs::metadata(dir);
+        let exists = matches!(&dir_meta, Ok(m) if m.is_dir());
+        let dir_unreadable = matches!(
+            &dir_meta,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied
+        );
         let mut valid_files = Vec::new();
 
+        if dir_unreadable {
+            invalid_files.push(InvalidSpecDiagnostics {
+                file: "<dir>".to_string(),
+                path: sanitize_path(dir),
+                error: "permission denied inspecting spec directory".to_string(),
+            });
+        }
+
         let remaining = MAX_SPEC_FILES.saturating_sub(total_scanned);
-        if exists && remaining > 0 {
+        if exists && remaining == 0 {
+            if let Ok(mut rd) = fs::read_dir(dir) {
+                if rd.next().is_some() {
+                    truncated = true;
+                }
+            }
+        } else if exists && remaining > 0 {
             let candidates = list_spec_files_in_dir(dir, remaining, &mut seen_canon_dirs);
+            if candidates.len() >= remaining {
+                if let Ok(rd) = fs::read_dir(dir) {
+                    let count = rd.take(remaining.saturating_add(1)).count();
+                    if count > remaining {
+                        truncated = true;
+                    }
+                }
+            }
             total_scanned = total_scanned.saturating_add(candidates.len());
             for (name, path, body) in candidates {
                 let clean_file = sanitize_text(&name);
@@ -466,6 +501,7 @@ fn inspect_specs(search_dirs: &[PathBuf]) -> SpecsDiagnostics {
         loaded_files,
         shadowed_files,
         invalid_files,
+        truncated,
     }
 }
 
@@ -518,17 +554,21 @@ where
         &cache_dir,
     );
 
-    let cfg_meta = fs::metadata(&cfg_path);
-    let cfg_exists = !matches!(&cfg_meta, Err(e) if e.kind() == io::ErrorKind::NotFound);
-    let (user_cfg, raw_diags) = load_user_config_from_path_with_diagnostics(&cfg_path);
-    let cfg_status = if !cfg_exists {
-        "missing"
-    } else if raw_diags.is_empty() {
-        "ok"
-    } else if raw_diags.iter().any(|d| d.line == 0) {
-        "error"
-    } else {
-        "warnings"
+    let (cfg_file_status, user_cfg, raw_diags) = load_user_config_with_status_from_path(&cfg_path);
+    let (cfg_exists, cfg_status) = match cfg_file_status {
+        ConfigFileStatus::Missing => (false, "missing"),
+        ConfigFileStatus::BrokenSymlink => (true, "broken_symlink"),
+        ConfigFileStatus::NotAFile => (true, "not_a_file"),
+        ConfigFileStatus::Unreadable => (true, "error"),
+        ConfigFileStatus::Readable => {
+            if raw_diags.is_empty() {
+                (true, "ok")
+            } else if raw_diags.iter().any(|d| d.line == 0) {
+                (true, "error")
+            } else {
+                (true, "warnings")
+            }
+        }
     };
 
     let no_color_active = env.no_color.as_deref().is_some_and(|v| !v.is_empty());
@@ -581,6 +621,12 @@ where
                 effective_min_height: user_cfg.ui.effective_min_height(),
             },
             keybindings_count: user_cfg.keybindings.bindings.len(),
+            keybindings: user_cfg
+                .keybindings
+                .bindings
+                .iter()
+                .map(|(chord, action)| sanitize_text(&format!("{chord} -> {}", action.as_str())))
+                .collect(),
         },
     };
 
@@ -604,9 +650,22 @@ where
     });
     let specs = inspect_specs(&spec_dirs);
 
+    let powershell_exe = match resolve_powershell_executable_with(env.is_windows, |name| {
+        if name == "pwsh" {
+            None
+        } else {
+            find_exe(name)
+        }
+    }) {
+        Some(path) => ProviderAvailability {
+            available: true,
+            path: Some(sanitize_path(&path)),
+        },
+        None => probe_provider(&mut find_exe, "powershell.exe"),
+    };
     let providers = ProvidersDiagnostics {
         pwsh: probe_provider(&mut find_exe, "pwsh"),
-        powershell_exe: probe_provider(&mut find_exe, "powershell.exe"),
+        powershell_exe,
         carapace: probe_provider(&mut find_exe, "carapace"),
         man: probe_provider(&mut find_exe, "man"),
     };
@@ -652,6 +711,7 @@ where
     };
 
     DoctorReport {
+        schema_version: DOCTOR_SCHEMA_VERSION,
         version: env!("CARGO_PKG_VERSION").to_string(),
         dialect: DialectDiagnostics {
             dialect: dialect.tag().to_string(),
@@ -796,7 +856,7 @@ pub fn format_doctor_human(report: &DoctorReport) -> String {
     };
     let _ = writeln!(
         out,
-        "  ps_metadata.json : {}{} — {}",
+        "  ps_metadata.json: {}{} — {}",
         sanitize_text(&ps.status),
         ps_detail,
         sanitize_text(&ps.path)
@@ -1281,7 +1341,7 @@ toggle_inspector = "f2"
         assert!(human.contains("zpane doctor"));
         assert!(human.contains("Shell Dialect: POSIX (posix)"));
         assert!(human.contains("NO_COLOR"));
-        assert!(human.contains("ps_metadata.json : ok (2 command(s)"));
+        assert!(human.contains("ps_metadata.json: ok (2 command(s)"));
         assert!(human.contains("cli_cache_posix.json: ok (1 entry/entries"));
         assert!(human.contains("Git Branch    : feat/doctor"));
         assert!(human.contains("package.json (2), justfile (1), Makefile (1), mise.toml (1)"));
@@ -1346,5 +1406,49 @@ toggle_inspector = "f2"
         assert_eq!(report.cache.ps_metadata.command_count, None);
         assert_eq!(report.cache.cli_cache.status, "invalid");
         assert_eq!(report.cache.cli_cache.entry_count, None);
+    }
+
+    #[test]
+    fn doctor_reports_schema_version_keybindings_dir_cache_windows_ps_and_broken_symlink() {
+        let tmp = TempDirGuard::new("extended_doctor");
+        let root = tmp.path();
+
+        let cfg_path = root.join("cfg.toml");
+        fs::write(&cfg_path, "[keybindings]\nconfirm = \"ctrl+y\"\n").unwrap();
+
+        let cache_dir = root.join("xdg_cache").join("zpane");
+        fs::create_dir_all(cache_dir.join("ps_metadata.json")).unwrap();
+
+        let mut env = base_unix_env(root);
+        env.is_windows = true;
+        env.local_appdata = Some(root.join("xdg_cache"));
+        env.zpane_config = Some(cfg_path.to_string_lossy().into_owned());
+
+        let report = build_doctor_report(&env, |exe| {
+            (exe == "powershell").then(|| PathBuf::from(r"C:\Windows\System32\powershell"))
+        });
+        assert_eq!(report.schema_version, 1);
+        assert_eq!(
+            report.config.overrides.keybindings,
+            vec!["ctrl+y -> confirm"]
+        );
+        assert_eq!(report.cache.ps_metadata.status, "not_a_file");
+        assert!(report.providers.powershell_exe.available);
+        assert_eq!(
+            report.providers.powershell_exe.path.as_deref(),
+            Some(r"C:\Windows\System32\powershell")
+        );
+
+        #[cfg(unix)]
+        {
+            let broken = root.join("broken.toml");
+            std::os::unix::fs::symlink(root.join("does_not_exist.toml"), &broken).unwrap();
+            let mut env2 = base_unix_env(root);
+            env2.zpane_config = Some(broken.to_string_lossy().into_owned());
+            let r2 = build_doctor_report(&env2, |_| None);
+            assert!(r2.config.exists);
+            assert_eq!(r2.config.status, "broken_symlink");
+            assert!(!r2.config.diagnostics.is_empty());
+        }
     }
 }

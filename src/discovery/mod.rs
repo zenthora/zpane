@@ -9,6 +9,7 @@ mod powershell;
 mod project_tasks;
 mod shell_rc;
 mod specs;
+mod toml_lite;
 
 pub use catalog::{load_catalog, reload_catalog, ShellDialect};
 pub use config::{
