@@ -2,7 +2,7 @@
 pkgname=zpane
 pkgver=0.7.0
 pkgrel=1
-pkgdesc="Blazing-fast 3-pane Miller Column Command, Subcommand, Parameter & Variable Explorer for PowerShell, Nushell, and POSIX shells"
+pkgdesc="3-pane Miller column command, subcommand, parameter & variable explorer for PowerShell, Nushell, and POSIX shells"
 arch=('x86_64' 'aarch64')
 url="https://github.com/zenthora/zpane"
 license=('MIT')

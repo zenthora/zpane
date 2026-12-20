@@ -6,11 +6,14 @@
 [![License: MIT](https://img.shields.io/github/license/zenthora/zpane)](LICENSE)
 ![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Termux-7aa2f7)
 
-**Blazing-fast 3-pane Miller Column Command, Subcommand, Parameter & Variable Explorer for PowerShell, macOS, Linux, Nushell, and Termux.**
+**3-pane Miller column command, subcommand, parameter & variable explorer for PowerShell, Bash, Zsh, Fish, and Nushell — a single offline Rust binary (~1.3 MB, 7 runtime crates) for Windows, macOS, Linux, and Termux.**
 
-`zpane` brings the spatial orientation of 3-column Miller file managers (`yazi`, `ranger`, `lf`) to interactive shell command construction. Instead of cycling through flat 1D tab-completion dropdowns or opening slow GUI dialogs (`Show-Command`), `zpane` lets you visually traverse commands, subcommands, PowerShell parameter sets, enum constraints, project tasks, and environment variables in a zero-flicker full-screen or inline terminal overlay—injecting the assembled command straight back into your active shell prompt buffer.
+`zpane` brings the 3-pane Miller column layout of terminal file managers (`yazi`, `ranger`, `lf`) to shell command discovery. Open it on demand (default `Alt+m`) in full-screen or inline below your prompt to browse commands, subcommands, flags, PowerShell parameter sets, project tasks, and environment variables side by side—then press `Enter` to drop the assembled command back into your live prompt buffer.
 
-![zpane 3-pane Miller column explorer](docs/assets/demo.svg)
+![zpane 3-pane Miller column explorer](docs/assets/demo.gif)
+
+<details>
+<summary>PowerShell preview (<code>Get-Process</code> with live <code>ParameterSet</code> pruning)</summary>
 
 ```text
 ╭ 1. Command / Scope (4921) ─────────┬ 2. Params [Set: Id] (19) ──────────────────┬ 3. Flags / Values / Info (11) ────────────────────╮
@@ -27,23 +30,23 @@
 ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ```
 
+</details>
+
 ---
 
-## Why `zpane`?
+## How `zpane` Fits Alongside Existing Tools
 
-Modern terminal workflows straddle two worlds: **PowerShell's rich CLR object/cmdlet ecosystem** (`Verb-Noun`, `[ValidateSet]` enums, mutually exclusive `ParameterSets`, `$env:*` / `$global:*` scopes) and **polyglot native CLI executables** (`git`, `cargo`, `winget`, `gh`, `docker`, `uv`, `prek`, `dnf`, `apt`, `pacman`, `pkg`, `just`, `mise`). Existing tools only cover one piece of the puzzle:
+`zpane` is an optional on-demand explorer for unfamiliar or deeply nested CLIs, PowerShell cmdlets/`ParameterSets`, project tasks, and environment variables—working offline from the actual binaries installed on your machine. It is meant to sit alongside, not replace, the shell tools you already use:
 
-| Capability | `zpane` | `bract` | `inshellisense` | `carapace-bin` | `Show-Command` | `PSReadLine` |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **3-Pane Cascading Miller Layout (Full & Inline)** | **Yes** | Yes | No (1D Popup) | No (Host Menu) | No (WPF GUI) | No (2D Grid) |
-| **Zero-Config Live CLI `--help` / `man` Parsing** | **Yes** | Yes | No (Static Specs) | No (Static Specs) | No | No |
-| **PowerShell CLR Reflection & MAML Help** | **Yes** | No | No | Partial | Yes | Yes |
-| **Dynamic `ParameterSet` Exclusivity Pruning** | **Yes** | No | No | No | Yes | No |
-| **Interactive `$env` / `$SHELL` / `$nu` Inspector** | **Yes** | No | No | No | No | Partial |
-| **In-Place Shell Prompt Buffer Replacement** | **Yes** | No | Yes | Yes | No | Yes |
-| **Windows, macOS, Linux (x86_64/arm64) & Termux** | **Yes** | Unix | Node.js | Yes | Windows GUI | PowerShell |
+| Tool | Strength / Focus | How `zpane` differs / complements it |
+| :--- | :--- | :--- |
+| **`PSReadLine` / `zsh` / `fish` Tab completion & `fzf-tab`** | Fast inline muscle-memory completion as you type | `zpane` is an on-demand 3-pane overlay (`Alt+m`) when you want to visually explore options, docs, and values together |
+| **`carapace-bin`** | Multi-shell completion engine with curated completers and dynamic actions | Pairs directly with `zpane`, which reads `carapace` specs and queries `carapace <cmd> export` automatically |
+| **`inshellisense`** | IDE-style floating autocomplete popup powered by curated Fig specs on every keystroke | `zpane` stays out of the way until summoned and introspects `--help`, `man`, and PowerShell CLR live without requiring a spec |
+| **`atuin` & `navi`** | Searchable, synced command history (`atuin`) and interactive cheatsheets (`navi`, which inspired `zpane`'s custom-value prompt) | `zpane` focuses on discovering syntax and flags directly from installed tools |
+| **`Show-Command`** | Native PowerShell WPF parameter form with full CLR reflection on Windows desktops | `zpane` brings `ParameterSet` pruning and MAML help inside any terminal (including SSH, Linux, macOS, and Windows Terminal) alongside native CLIs |
 
-See [`docs/prior-art-and-alternatives.md`](docs/prior-art-and-alternatives.md) for a deep-dive architectural comparison.
+See [`docs/prior-art-and-alternatives.md`](docs/prior-art-and-alternatives.md) for architectural notes on related projects and inspirations.
 
 ---
 
@@ -66,32 +69,16 @@ See [`docs/prior-art-and-alternatives.md`](docs/prior-art-and-alternatives.md) f
   - Typing in Pane 3 dynamically creates an interactive `✏ Use "<value>"` entry (inspired by `navi`), while `F1` / `Alt+I` / `Alt+?` opens a scrollable full-description Inspector drawer showing aliases, Parameter Sets, mandatory/positional/pipeline metadata, and MAML docs.
 - **Read-Only Diagnostics (`zpane doctor [--json] [--strict]`)**:
   - Inspect detected Shell Dialect and reason, `config.toml` diagnostics and active overrides, cache status/entry counts/age, XDG spec search directories and loaded specs, external provider availability (`pwsh`, `powershell.exe`, `carapace`, `man`), and runtime context without touching or creating any files. Pass `--strict` to exit with code `1` when config, cache, or spec errors are present.
-- **Sub-Millisecond Synchronized Terminal Rendering**:
+- **Synchronized Terminal Rendering**:
   - Renders directly to `CONOUT$` (Windows) or `/dev/tty` (macOS/Linux/Termux) with DEC Mode 2026 Synchronized Output (`\x1b[?2026h`…`\x1b[?2026l`), event-burst coalescing, and zero-allocation fuzzy subsequence matching (~85µs per interactive step across 5,000+ commands).
 
 ---
 
 ## Installation
 
-### `cargo-binstall` / Cargo (`crates.io` / Source)
-
-```powershell
-# Download prebuilt binary from GitHub Releases (no compilation)
-cargo binstall zpane
-
-# Or compile & install published release from crates.io
-cargo install zpane
-
-# Or build and install from a local checkout
-cargo install --path .
-
-# Optional: pre-warm PowerShell metadata & priority CLI cache
-zpane --warm
-```
-
 ### Homebrew (macOS arm64/x86_64 & Linux arm64/x86_64)
 
-Rendered release formulas are generated from [`packaging/homebrew/zpane.rb`](packaging/homebrew/zpane.rb) and published to the tap:
+Formula published in [`zenthora/homebrew-tap`](https://github.com/zenthora/homebrew-tap) (template at [`packaging/homebrew/zpane.rb`](packaging/homebrew/zpane.rb)):
 
 ```bash
 brew install zenthora/tap/zpane
@@ -105,13 +92,28 @@ Release manifests are rendered from [`packaging/scoop/zpane.json`](packaging/sco
 scoop install https://github.com/zenthora/zpane/releases/latest/download/zpane.json
 ```
 
-### WinGet (Windows x86_64)
-
-WinGet manifests live under [`packaging/winget/`](packaging/winget/) (`PackageIdentifier: zenthora.zpane`):
+### `cargo-binstall` / Cargo (`crates.io` / Git / Source)
 
 ```powershell
-winget install zenthora.zpane
+# Download prebuilt binary from GitHub Releases (no compilation)
+cargo binstall zpane
+
+# Or compile & install published release from crates.io
+cargo install zpane
+
+# Or compile the latest release directly from GitHub
+cargo install --git https://github.com/zenthora/zpane --tag v0.7.0
+
+# Or build and install from a local checkout
+cargo install --path .
+
+# Optional: pre-warm PowerShell metadata & priority CLI cache
+zpane --warm
 ```
+
+### WinGet (Windows x86_64)
+
+WinGet manifests live under [`packaging/winget/`](packaging/winget/) (`PackageIdentifier: zenthora.zpane`). The package submission is awaiting moderator review in [`microsoft/winget-pkgs#485968`](https://github.com/microsoft/winget-pkgs/pull/485968); in the meantime, use Scoop or the prebuilt Windows `.zip` below.
 
 ### Prebuilt Release Archives
 
@@ -125,8 +127,9 @@ Each GitHub Release publishes deterministic archives and `SHA256SUMS` for:
 Install the prebuilt `.pkg.tar.zst` release package (`x86_64` or `aarch64`) or build from [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD):
 
 ```bash
-# Install release package directly
-sudo pacman -U dist/zpane-0.7.0-1-x86_64.pkg.tar.zst
+# Download and install the release package (replace x86_64 with aarch64 for ARM64)
+curl -LO https://github.com/zenthora/zpane/releases/latest/download/zpane-0.7.0-1-x86_64.pkg.tar.zst
+sudo pacman -U zpane-0.7.0-1-x86_64.pkg.tar.zst
 
 # Or build from PKGBUILD
 cd packaging/arch && makepkg -si
@@ -135,7 +138,9 @@ cd packaging/arch && makepkg -si
 ### Debian / Ubuntu (`.deb` — `amd64` & `arm64`)
 
 ```bash
-sudo dpkg -i dist/zpane_0.7.0-1_amd64.deb
+# Replace amd64 with arm64 for ARM64
+curl -LO https://github.com/zenthora/zpane/releases/latest/download/zpane_0.7.0-1_amd64.deb
+sudo dpkg -i zpane_0.7.0-1_amd64.deb
 ```
 
 ### Fedora / RHEL / openSUSE (`.rpm` — `x86_64` & `aarch64`)
@@ -143,9 +148,11 @@ sudo dpkg -i dist/zpane_0.7.0-1_amd64.deb
 Install the prebuilt `.rpm` package via `dnf` / `rpm` or build from [`packaging/fedora/zpane.spec`](packaging/fedora/zpane.spec):
 
 ```bash
-sudo dnf install ./dist/zpane-0.7.0-1.x86_64.rpm
+# Replace x86_64 with aarch64 for ARM64
+curl -LO https://github.com/zenthora/zpane/releases/latest/download/zpane-0.7.0-1.x86_64.rpm
+sudo dnf install ./zpane-0.7.0-1.x86_64.rpm
 # or
-sudo rpm -Uvh dist/zpane-0.7.0-1.x86_64.rpm
+sudo rpm -Uvh zpane-0.7.0-1.x86_64.rpm
 ```
 
 ### Android Termux (`aarch64`)
@@ -153,6 +160,7 @@ sudo rpm -Uvh dist/zpane-0.7.0-1.x86_64.rpm
 Install the Termux `.deb` package (built with the `/data/data/com.termux/files/usr` prefix) or see [`packaging/termux/build.sh`](packaging/termux/build.sh):
 
 ```bash
+curl -LO https://github.com/zenthora/zpane/releases/latest/download/zpane_0.7.0_aarch64.deb
 dpkg -i zpane_0.7.0_aarch64.deb
 zpane --warm
 ```
@@ -169,9 +177,10 @@ Generate and evaluate the integration script directly with `zpane init` (default
 - **Fish (`~/.config/fish/config.fish`)**: `zpane init fish | source`
 - **Nushell (`config.nu`)**: save `zpane init nu | save -f ~/.config/nushell/zpane.nu` and add `source ~/.config/nushell/zpane.nu`
 
-Or paste the explicit snippets below:
+Or expand the manual snippets below:
 
-### PowerShell (`$PROFILE`)
+<details>
+<summary><strong>PowerShell</strong> (<code>$PROFILE</code>)</summary>
 
 Bind `Alt+M` in `PSReadLine` to open `zpane` seeded with your current prompt line, cursor offset, recent history, and live session variables/functions, replacing the buffer in place upon pressing `Enter`:
 
@@ -257,7 +266,10 @@ function Invoke-ZpaneWidget {
 Set-PSReadLineKeyHandler -Chord 'Alt+m' -ScriptBlock { Invoke-ZpaneWidget }
 ```
 
-### Zsh (`~/.zshrc`)
+</details>
+
+<details>
+<summary><strong>Zsh</strong> (<code>~/.zshrc</code>)</summary>
 
 ```zsh
 _zpane_widget() {
@@ -282,7 +294,10 @@ zle -N _zpane_widget
 bindkey '^[m' _zpane_widget
 ```
 
-### Bash (`~/.bashrc`)
+</details>
+
+<details>
+<summary><strong>Bash</strong> (<code>~/.bashrc</code>)</summary>
 
 ```bash
 _zpane_readline() {
@@ -313,7 +328,10 @@ _zpane_readline() {
 bind -x '"\em": _zpane_readline'
 ```
 
-### Fish (`~/.config/fish/config.fish`)
+</details>
+
+<details>
+<summary><strong>Fish</strong> (<code>~/.config/fish/config.fish</code>)</summary>
 
 ```fish
 function _zpane_fish
@@ -351,7 +369,10 @@ end
 bind \em _zpane_fish
 ```
 
-### Nushell (`config.nu`)
+</details>
+
+<details>
+<summary><strong>Nushell</strong> (<code>config.nu</code>)</summary>
 
 ```nu
 def _zpane_widget [] {
@@ -395,6 +416,8 @@ $env.config.keybindings = (
     }
 )
 ```
+
+</details>
 
 ---
 

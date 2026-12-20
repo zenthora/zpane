@@ -543,7 +543,7 @@ package_arch() {
 pkgname = zpane
 pkgbase = zpane
 pkgver = ${VERSION}-${REL}
-pkgdesc = Blazing-fast 3-pane Miller Column Command, Subcommand, Parameter & Variable Explorer
+pkgdesc = 3-pane Miller column command, subcommand, parameter & variable explorer
 url = https://github.com/zenthora/zpane
 builddate = ${SOURCE_DATE_EPOCH}
 packager = zenthora <105382125+zenthora@users.noreply.github.com>
