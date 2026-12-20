@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-20
+
+### Features
+
+- *(discovery)* Fix catalog specs, PS MAML parsing, symlinked CWD, and Zsh history (#18)
+- *(discovery)* Unify TOML parser, add Taskfile/Deno/Cargo tasks & Fish conf.d, and harden config/doctor (#19)
+- *(ui)* Add responsive footers, init --height, doctor --strict, Bash UTF-8 cursor fix, and docs sync (#20)
+
+### Bug Fixes
+
+- *(core)* Harden escape stripping, shell quoting, session async state, and fuzzy filter updates (#16)
+- *(discovery)* Harden introspection workers, CLI help parsers, and YAML/carapace specs (#17)
+
+### Miscellaneous Tasks
+
+- *(discovery)* Remove unused read_tail_string helper after PR merges
+
 ## [0.6.1] - 2026-12-20
 
 ### Bug Fixes
@@ -17,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Miscellaneous Tasks
 
 - *(release)* Test Nushell init in CI, fail loudly on release source fetch, pin Actions, and sync docs (#15)
+- *(release)* Bump version to 0.6.1 and update CHANGELOG.md
 
 ## [0.6.0] - 2026-11-21
 
