@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -703,34 +703,6 @@ pub(super) fn read_bounded_string_lossy(path: &Path, max_bytes: u64) -> Option<S
 
 pub(super) fn home_dir() -> Option<PathBuf> {
     non_empty_abs_env_path("HOME").or_else(|| non_empty_abs_env_path("USERPROFILE"))
-}
-
-pub(super) fn read_tail_string(path: &Path, max_bytes: u64) -> Option<String> {
-    let pre = fs::metadata(path).ok()?;
-    if !pre.file_type().is_file() {
-        return None;
-    }
-    let mut file = fs::File::open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.file_type().is_file() {
-        return None;
-    }
-    let len = meta.len();
-    let drop_first_line = if len > max_bytes {
-        file.seek(SeekFrom::Start(len - max_bytes)).ok()?;
-        true
-    } else {
-        false
-    };
-    let mut buf = Vec::with_capacity(len.min(max_bytes).min(65_536) as usize);
-    file.take(max_bytes).read_to_end(&mut buf).ok()?;
-    let text = String::from_utf8_lossy(&buf);
-    if drop_first_line {
-        if let Some((_, rest)) = text.split_once('\n') {
-            return Some(rest.to_string());
-        }
-    }
-    Some(text.into_owned())
 }
 
 pub(super) fn collect_path_dirs_with_prefix(
