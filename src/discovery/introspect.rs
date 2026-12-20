@@ -5147,8 +5147,13 @@ Options:
                 CommandRunOutcome::Output("Options:\n  --output <PATH>  Output path\n".to_string())
             }
         };
+        let abs_tool = if cfg!(windows) {
+            r"C:\Tools\mytool.exe"
+        } else {
+            "/usr/bin/mytool"
+        };
         let out = introspect_cli_chain_with_fallbacks(
-            &["/usr/bin/mytool", "sub"],
+            &[abs_tool, "sub"],
             ShellDialect::Posix,
             true,
             false,
