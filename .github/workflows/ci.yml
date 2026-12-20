@@ -23,10 +23,10 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
       - name: Check formatting
@@ -41,14 +41,19 @@ jobs:
       - name: Install zsh and fish (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y zsh fish
-      - name: Install fish (macOS; zsh is preinstalled)
+      - name: Install Nushell (Linux)
+        if: runner.os == 'Linux'
+        uses: hustcer/setup-nu@1b8faed9a8ff673c8ce0beae243e0b72d0787241 # v3
+        with:
+          version: '*'
+      - name: Install fish and nushell (macOS; zsh is preinstalled)
         if: runner.os == 'macOS'
-        run: brew install fish
+        run: brew install fish nushell
 
-      - name: Shell-init syntax smoke (bash, zsh, fish)
+      - name: Shell-init syntax smoke (bash, zsh, fish, nu)
         if: runner.os != 'Windows'
         shell: bash
-        run: bash scripts/ci-shell-init-smoke.sh target/debug/zpane bash zsh fish
+        run: bash scripts/ci-shell-init-smoke.sh target/debug/zpane bash zsh fish nu
       - name: Shell-init syntax smoke (bash)
         if: runner.os == 'Windows'
         shell: bash
@@ -63,7 +68,7 @@ jobs:
     name: Packaging scripts and manifests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Syntax-check packaging scripts

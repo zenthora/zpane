@@ -10,7 +10,7 @@ PackageUrl: https://github.com/zenthora/zpane
 License: MIT
 LicenseUrl: https://github.com/zenthora/zpane/blob/main/LICENSE
 ShortDescription: 3-pane Miller column command, subcommand, parameter & variable explorer
-Description: zpane brings the spatial orientation of 3-column Miller file managers to interactive shell command construction across PowerShell and POSIX shells.
+Description: zpane brings the spatial orientation of 3-column Miller file managers to interactive shell command construction across PowerShell, Nushell, and POSIX shells.
 Moniker: zpane
 Tags:
   - cli

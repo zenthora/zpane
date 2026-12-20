@@ -3,7 +3,7 @@ name = "zpane"
 version = "0.6.0"
 edition = "2021"
 authors = ["zenthora <105382125+zenthora@users.noreply.github.com>"]
-description = "Blazing-fast 3-pane Miller Column Command, Subcommand, Parameter & Variable Explorer for PowerShell, Linux, and Termux"
+description = "Blazing-fast 3-pane Miller Column Command, Subcommand, Parameter & Variable Explorer for PowerShell, Bash, Zsh, Fish, and Nushell on Windows, macOS, Linux, and Termux"
 readme = "README.md"
 license = "MIT"
 repository = "https://github.com/zenthora/zpane"
@@ -43,7 +43,7 @@ copyright = "2026, zenthora <105382125+zenthora@users.noreply.github.com>"
 license-file = ["LICENSE", "0"]
 extended-description = """\
 zpane is a 3-pane Miller column command, subcommand, parameter, and \
-environment variable explorer for PowerShell and POSIX shells (Bash, Zsh, Fish, Termux)."""
+environment variable explorer for PowerShell, Nushell, and POSIX shells (Bash, Zsh, Fish, Termux)."""
 depends = "$auto"
 section = "utils"
 priority = "optional"
