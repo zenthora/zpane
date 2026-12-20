@@ -1,7 +1,7 @@
 use crate::discovery::{
     apply_ps_help_to_entry, BindableAction, CliIntrospector, HeightSpec, Introspect,
-    KeybindingsConfig, PsCmdHelp, ShellDialect, UiConfig, UiStyle, DEFAULT_MIN_HEIGHT,
-    MAX_MIN_HEIGHT,
+    KeybindingsConfig, PsCmdHelp, PsHelpLookup, ShellDialect, UiConfig, UiStyle,
+    DEFAULT_MIN_HEIGHT, MAX_MIN_HEIGHT,
 };
 use crate::fuzzy::PaneList;
 use crate::model::{
@@ -21,7 +21,7 @@ use crate::ui::{
 };
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::borrow::Cow;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Semantic user actions accepted by [`MillerSession`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1113,8 +1113,8 @@ pub struct MillerSession<I: Introspect = CliIntrospector> {
     last_p1_identity: Option<(String, EntryKind)>,
     last_p2_text: Option<String>,
     last_inspected_identity: Option<(String, EntryKind)>,
-    ps_help_requested: HashSet<String>,
-    ps_help_applied: HashSet<String>,
+    ps_help_requested: HashMap<String, bool>,
+    ps_help_resolved: HashMap<String, bool>,
     skip_child_filter_clear_once: bool,
     introspector: I,
     catalog_loader: Option<CatalogLoader>,
@@ -1164,8 +1164,8 @@ impl<I: Introspect> MillerSession<I> {
             last_p1_identity: None,
             last_p2_text: None,
             last_inspected_identity: None,
-            ps_help_requested: HashSet::new(),
-            ps_help_applied: HashSet::new(),
+            ps_help_requested: HashMap::new(),
+            ps_help_resolved: HashMap::new(),
             skip_child_filter_clear_once: false,
             introspector,
             catalog_loader: None,
@@ -1359,6 +1359,14 @@ impl<I: Introspect> MillerSession<I> {
     /// affected panes live while preserving user cursor/filter state where possible.
     pub fn poll_discovery(&mut self) -> bool {
         let poll = self.introspector.poll_updates();
+        for missed_key in self.introspector.take_ps_help_misses() {
+            if let Some(allow_sub) = self.ps_help_requested.remove(&missed_key) {
+                self.ps_help_resolved
+                    .entry(missed_key)
+                    .and_modify(|prev| *prev |= allow_sub)
+                    .or_insert(allow_sub);
+            }
+        }
         if !poll.any() {
             return false;
         }
@@ -1377,29 +1385,26 @@ impl<I: Introspect> MillerSession<I> {
     }
 
     fn apply_ps_help_to_pane1(&mut self, cmd_key: &str, help: &PsCmdHelp) {
-        let prev_p1 = self
-            .selected_entry(Pane::First)
-            .map(|e| (e.text.clone(), e.kind));
-        let mut entries = self.panes[0].entries().to_vec();
-        let mut changed = false;
-        for e in &mut entries {
-            if matches!(
-                e.kind,
-                EntryKind::Cmdlet | EntryKind::Func | EntryKind::Alias
-            ) && e.text.eq_ignore_ascii_case(cmd_key)
-            {
-                apply_ps_help_to_entry(e, help);
-                changed = true;
-            }
-        }
+        let changed = self.panes[0].mutate_entries_in_place(
+            |e| {
+                matches!(
+                    e.kind,
+                    EntryKind::Cmdlet | EntryKind::Func | EntryKind::Alias
+                ) && e.text.eq_ignore_ascii_case(cmd_key)
+            },
+            |e| apply_ps_help_to_entry(e, help),
+        );
         if !changed {
             return;
         }
-        self.panes[0].set_entries(entries);
-        if let Some((txt, kind)) = prev_p1 {
-            self.panes[0].select_first_matching(|e| e.text == txt && e.kind == kind);
+        if self.selected_entry(Pane::First).is_some_and(|e| {
+            matches!(
+                e.kind,
+                EntryKind::Cmdlet | EntryKind::Func | EntryKind::Alias
+            ) && e.text.eq_ignore_ascii_case(cmd_key)
+        }) {
+            self.pane2_cache_stale = true;
         }
-        self.pane2_cache_stale = true;
         self.dirty = true;
     }
 
@@ -1419,19 +1424,35 @@ impl<I: Introspect> MillerSession<I> {
         else {
             return;
         };
+        let allow_subprocess = self.inspector_expanded;
         let key = cmd_name.to_ascii_lowercase();
-        if self.ps_help_applied.contains(&key) {
-            return;
+        if let Some(&full_resolved) = self.ps_help_resolved.get(&key) {
+            if full_resolved || !allow_subprocess {
+                return;
+            }
         }
-        if let Some(help) = self
+        match self
             .introspector
-            .query_ps_help(&cmd_name, help_file.as_deref())
+            .query_ps_help(&cmd_name, help_file.as_deref(), allow_subprocess)
         {
-            self.apply_ps_help_to_pane1(&key, &help);
-            self.ps_help_requested.remove(&key);
-            self.ps_help_applied.insert(key);
-        } else {
-            self.ps_help_requested.insert(key);
+            PsHelpLookup::Found(help) => {
+                self.apply_ps_help_to_pane1(&key, &help);
+                self.ps_help_requested.remove(&key);
+                self.ps_help_resolved.insert(key, true);
+            }
+            PsHelpLookup::NotFound => {
+                self.ps_help_requested.remove(&key);
+                self.ps_help_resolved
+                    .entry(key)
+                    .and_modify(|prev| *prev |= allow_subprocess)
+                    .or_insert(allow_subprocess);
+            }
+            PsHelpLookup::Pending => {
+                self.ps_help_requested
+                    .entry(key)
+                    .and_modify(|prev| *prev |= allow_subprocess)
+                    .or_insert(allow_subprocess);
+            }
         }
     }
 
@@ -1439,19 +1460,33 @@ impl<I: Introspect> MillerSession<I> {
         if !self.dialect.is_powershell() || self.ps_help_requested.is_empty() {
             return;
         }
-        let pending: Vec<String> = self.ps_help_requested.iter().cloned().collect();
-        for key in pending {
-            if let Some(help) = self.introspector.query_ps_help(&key, None) {
-                self.apply_ps_help_to_pane1(&key, &help);
-                self.ps_help_requested.remove(&key);
-                self.ps_help_applied.insert(key);
+        let pending: Vec<(String, bool)> = self
+            .ps_help_requested
+            .iter()
+            .map(|(k, &allow_sub)| (k.clone(), allow_sub))
+            .collect();
+        for (key, allow_sub) in pending {
+            match self.introspector.query_ps_help(&key, None, allow_sub) {
+                PsHelpLookup::Found(help) => {
+                    self.apply_ps_help_to_pane1(&key, &help);
+                    self.ps_help_requested.remove(&key);
+                    self.ps_help_resolved.insert(key, true);
+                }
+                PsHelpLookup::NotFound => {
+                    self.ps_help_requested.remove(&key);
+                    self.ps_help_resolved
+                        .entry(key)
+                        .and_modify(|prev| *prev |= allow_sub)
+                        .or_insert(allow_sub);
+                }
+                PsHelpLookup::Pending => {}
             }
         }
     }
 
     fn apply_catalog_update(&mut self, mut entries: Vec<Entry>) {
         self.ps_help_requested.clear();
-        self.ps_help_applied.clear();
+        self.ps_help_resolved.clear();
         sanitize_catalog_entries(&mut entries, self.dialect, &self.runtime_ctx);
         let prev_p1 = self
             .selected_entry(Pane::First)
@@ -1574,6 +1609,9 @@ impl<I: Introspect> MillerSession<I> {
                     let exe = primary_exe_for_entry(p1).to_string();
                     self.introspector.invalidate_command(&exe);
                 }
+                self.introspector.clear_ps_help_cache();
+                self.ps_help_requested.clear();
+                self.ps_help_resolved.clear();
                 self.cached_common_vars = None;
                 if let Some(loader) = self.catalog_loader.as_mut() {
                     let entries = loader(self.dialect);
@@ -5285,16 +5323,21 @@ confirm = "ctrl+y"
             fn flush(&mut self) -> bool {
                 false
             }
-            fn query_ps_help(&mut self, cmd: &str, _help_file: Option<&str>) -> Option<PsCmdHelp> {
+            fn query_ps_help(
+                &mut self,
+                cmd: &str,
+                _help_file: Option<&str>,
+                _allow_subprocess: bool,
+            ) -> PsHelpLookup {
                 let k = cmd.to_ascii_lowercase();
                 if let Some(h) = self.ready.borrow().get(&k) {
-                    return Some(h.clone());
+                    return PsHelpLookup::Found(h.clone());
                 }
                 let mut pend = self.pending.borrow_mut();
                 if !pend.contains(&k) {
                     pend.push(k);
                 }
-                None
+                PsHelpLookup::Pending
             }
         }
 
@@ -5387,6 +5430,123 @@ confirm = "ctrl+y"
             !frame_set_b.contains("[req]"),
             "Target is optional in SetB so [req] must disappear: {frame_set_b}"
         );
+    }
+
+    #[test]
+    fn test_session_ps_help_drops_negative_lookups_gates_subprocess_and_reloads() {
+        use crate::discovery::PsCmdHelp;
+
+        struct SubprocessGatedPsHelpFake {
+            sub_available: HashMap<String, PsCmdHelp>,
+            ready: HashMap<String, Option<PsCmdHelp>>,
+            pending: Vec<(String, bool)>,
+            misses: Vec<String>,
+            sub_calls: Rc<RefCell<usize>>,
+            clears: Rc<RefCell<usize>>,
+        }
+
+        impl Introspect for SubprocessGatedPsHelpFake {
+            fn query(&mut self, _chain: &[&str]) -> Vec<Entry> {
+                Vec::new()
+            }
+            fn poll_updates(&mut self) -> PollResult {
+                let mut updated = false;
+                for (k, allow_sub) in std::mem::take(&mut self.pending) {
+                    if allow_sub {
+                        *self.sub_calls.borrow_mut() += 1;
+                        if let Some(h) = self.sub_available.get(&k) {
+                            self.ready.insert(k, Some(h.clone()));
+                            updated = true;
+                            continue;
+                        }
+                    }
+                    self.ready.insert(k.clone(), None);
+                    self.misses.push(k);
+                }
+                PollResult {
+                    introspected: false,
+                    catalog_reloaded: None,
+                    ps_help_updated: updated,
+                }
+            }
+            fn flush(&mut self) -> bool {
+                false
+            }
+            fn query_ps_help(
+                &mut self,
+                cmd: &str,
+                _help_file: Option<&str>,
+                allow_subprocess: bool,
+            ) -> PsHelpLookup {
+                let k = cmd.to_ascii_lowercase();
+                match self.ready.get(&k) {
+                    Some(Some(h)) => PsHelpLookup::Found(h.clone()),
+                    Some(None) if !allow_subprocess => PsHelpLookup::NotFound,
+                    _ => {
+                        self.pending.push((k, allow_subprocess));
+                        PsHelpLookup::Pending
+                    }
+                }
+            }
+            fn take_ps_help_misses(&mut self) -> Vec<String> {
+                std::mem::take(&mut self.misses)
+            }
+            fn clear_ps_help_cache(&mut self) {
+                *self.clears.borrow_mut() += 1;
+                self.ready.clear();
+                self.pending.clear();
+                self.misses.clear();
+            }
+        }
+
+        let sub_calls = Rc::new(RefCell::new(0usize));
+        let clears = Rc::new(RefCell::new(0usize));
+        let fake = SubprocessGatedPsHelpFake {
+            sub_available: HashMap::from([(
+                "invoke-userfunc".to_string(),
+                PsCmdHelp {
+                    synopsis: "From Get-Help subprocess.".to_string(),
+                    description: String::new(),
+                    params: HashMap::new(),
+                },
+            )]),
+            ready: HashMap::new(),
+            pending: Vec::new(),
+            misses: Vec::new(),
+            sub_calls: Rc::clone(&sub_calls),
+            clears: Rc::clone(&clears),
+        };
+
+        let mut session = MillerSession::new(
+            vec![Entry::new(
+                "Invoke-UserFunc",
+                "Invoke-UserFunc",
+                EntryKind::Func,
+                "PowerShell Func",
+            )],
+            fake,
+            "",
+            Viewport::new(100, 16),
+            ShellDialect::PowerShell,
+        );
+
+        // Initial MAML-only lookup misses without redrawing and clears ps_help_requested.
+        assert!(!session.poll_discovery());
+        assert_eq!(*sub_calls.borrow(), 0);
+        assert!(session.ps_help_requested.is_empty());
+
+        // Opening F1 inspector upgrades to allow_subprocess = true and populates help.
+        session.apply(UserAction::ToggleInspector);
+        assert!(session.poll_discovery());
+        assert_eq!(*sub_calls.borrow(), 1);
+        assert_eq!(
+            session.view().panes[0].selected().unwrap().desc,
+            "From Get-Help subprocess."
+        );
+
+        // Ctrl+R clears PS help cache on the introspector.
+        session.apply(UserAction::ReloadCatalog);
+        assert_eq!(*clears.borrow(), 1);
     }
 
     #[test]

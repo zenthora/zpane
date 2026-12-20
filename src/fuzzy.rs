@@ -68,6 +68,24 @@ impl PaneList {
         self.recompute_full();
     }
 
+    /// Mutates entries matching `predicate` in place without cloning the backing list or
+    /// recomputing fuzzy matches. Intended for metadata updates (such as descriptions and child
+    /// docs) that preserve entry identity, labels, and ordering.
+    pub fn mutate_entries_in_place(
+        &mut self,
+        mut predicate: impl FnMut(&Entry) -> bool,
+        mut mutate: impl FnMut(&mut Entry),
+    ) -> bool {
+        let mut changed = false;
+        for entry in &mut self.entries {
+            if predicate(entry) {
+                mutate(entry);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn push_filter_char(&mut self, ch: char) {
         if crate::sanitize::is_disallowed_control(ch) {
             return;
@@ -1050,5 +1068,36 @@ mod tests {
             secs < 10.0,
             "PaneList filtering throughput regressed severely: {secs:.2}s"
         );
+    }
+
+    #[test]
+    fn test_mutate_entries_in_place_preserves_filter_and_selection() {
+        let entries = vec![
+            Entry::new("Get-Process", "Get-Process", EntryKind::Cmdlet, "Module"),
+            Entry::new("Get-Service", "Get-Service", EntryKind::Cmdlet, "Module"),
+        ];
+        let mut pane = PaneList::new(entries);
+        pane.push_filter_char('s');
+        pane.push_filter_char('e');
+        pane.push_filter_char('r');
+        assert_eq!(
+            pane.selected().map(|e| e.text.as_str()),
+            Some("Get-Service")
+        );
+
+        let changed = pane.mutate_entries_in_place(
+            |e| e.text.eq_ignore_ascii_case("get-service"),
+            |e| e.desc = "Gets services on the computer.".to_string(),
+        );
+        assert!(changed);
+        assert_eq!(
+            pane.selected().map(|e| e.text.as_str()),
+            Some("Get-Service")
+        );
+        assert_eq!(
+            pane.selected().map(|e| e.desc.as_str()),
+            Some("Gets services on the computer.")
+        );
+        assert!(!pane.mutate_entries_in_place(|e| e.text == "Nope", |_| {}));
     }
 }
