@@ -39,8 +39,10 @@ fn leading_ws_count(line: &str) -> usize {
     let mut idx = 0usize;
     while idx < bytes.len() {
         let b = bytes[idx];
-        if b == b' ' || b == b'\t' {
+        if b == b' ' {
             idx += 1;
+        } else if b == b'\t' {
+            idx += 4;
         } else if b < 0x80 && b != b'\x0b' && b != b'\x0c' && b != b'\r' && b != b'\n' {
             return idx;
         } else {
@@ -293,7 +295,7 @@ fn refine_flag_parts<'a>(
         aliases.push(short);
     }
 
-    // 1. Click/Typer boolean toggle pair: `--verbose / --no-verbose`
+    // 1. Click/Typer boolean toggle pair: `--verbose / --no-verbose` or `--verbose/--no-verbose`
     if let Some(after_slash) = arg_hint.strip_prefix('/') {
         let toggle = after_slash.trim();
         if toggle.starts_with('-') {
@@ -371,7 +373,12 @@ fn populate_arg_hint_enums(entry: &mut Entry, arg_hint: &str) {
             return;
         }
         (s, ',')
-    } else if let Some(s) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+    } else if let Some(s) = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .or_else(|| trimmed.strip_prefix('<').and_then(|s| s.strip_suffix('>')))
+        .or_else(|| trimmed.strip_prefix('(').and_then(|s| s.strip_suffix(')')))
+    {
         if !s.contains('|') {
             return;
         }
@@ -492,9 +499,37 @@ fn try_push_subcmd_entry(
     Some(subcmds.len() - 1)
 }
 
+fn find_ignore_ascii_case(haystack: &str, needle: &str) -> Option<usize> {
+    let n_bytes = needle.as_bytes();
+    let h_bytes = haystack.as_bytes();
+    if n_bytes.is_empty() || h_bytes.len() < n_bytes.len() {
+        return None;
+    }
+    (0..=h_bytes.len() - n_bytes.len()).find(|&i| {
+        haystack.is_char_boundary(i) && h_bytes[i..i + n_bytes.len()].eq_ignore_ascii_case(n_bytes)
+    })
+}
+
+fn find_allowed_values_end(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    for (i, ch) in s.char_indices() {
+        if ch == '\n' {
+            return i;
+        }
+        if ch == '.' {
+            let prev_alnum = i > 0 && bytes[i - 1].is_ascii_alphanumeric();
+            let next_alnum = bytes.get(i + 1).is_some_and(u8::is_ascii_alphanumeric);
+            if !(prev_alnum && next_alnum) {
+                return i;
+            }
+        }
+    }
+    s.len()
+}
+
 fn extract_possible_values_slice(desc: &str) -> Option<&str> {
     const POSSIBLE_PREFIX: &str = "[possible values:";
-    const ALLOWED_PREFIX: &str = "Allowed values:";
+    const ALLOWED_PREFIX: &str = "allowed values:";
 
     let mut offset = 0usize;
     let mut check_possible = true;
@@ -512,7 +547,7 @@ fn extract_possible_values_slice(desc: &str) -> Option<&str> {
             None
         };
         let allowed_idx = if check_allowed {
-            let found = tail.find(ALLOWED_PREFIX);
+            let found = find_ignore_ascii_case(tail, ALLOWED_PREFIX);
             if found.is_none() {
                 check_allowed = false;
             }
@@ -537,15 +572,12 @@ fn extract_possible_values_slice(desc: &str) -> Option<&str> {
                 let after_start = a + ALLOWED_PREFIX.len();
                 let after = &tail[after_start..];
                 let trimmed = after.trim_start();
-                let end = trimmed.find(['.', '\n']).unwrap_or(trimmed.len());
-                if end > 0 {
-                    return Some(trimmed[..end].trim());
+                let end = find_allowed_values_end(trimmed);
+                let candidate = trimmed[..end].trim();
+                if !candidate.is_empty() {
+                    return Some(candidate);
                 }
-                let raw_end = after.find(['.', '\n']).unwrap_or(after.len());
-                if raw_end > 0 {
-                    return Some("");
-                }
-                offset += after_start;
+                offset += after_start + 1;
             }
             (Some(p), None) => {
                 let after = &tail[p + POSSIBLE_PREFIX.len()..];
@@ -562,23 +594,60 @@ fn extract_possible_values_slice(desc: &str) -> Option<&str> {
 }
 
 fn extract_default_value_slice(desc: &str) -> Option<&str> {
-    const DEFAULT_PREFIX: &str = "[default:";
+    const DEFAULT_BRACKET: &str = "[default:";
+    const DEFAULT_PAREN: &str = "(default ";
 
     let mut rest = desc;
-    while let Some(pos) = rest.find(DEFAULT_PREFIX) {
-        let after = &rest[pos + DEFAULT_PREFIX.len()..];
-        let close = after.find(']')?;
+    while let Some(pos) = find_ignore_ascii_case(rest, DEFAULT_BRACKET) {
+        let after = &rest[pos + DEFAULT_BRACKET.len()..];
+        let Some(close) = after.find(']') else {
+            break;
+        };
         if close > 0 {
             return Some(after[..close].trim());
         }
         rest = &after[1..];
+    }
+    let mut rest = desc;
+    while let Some(pos) = find_ignore_ascii_case(rest, DEFAULT_PAREN) {
+        let after = &rest[pos + DEFAULT_PAREN.len()..];
+        let Some(close) = after.find(')') else {
+            break;
+        };
+        let val = after[..close].trim().trim_matches('"').trim_matches('\'');
+        if !val.is_empty() {
+            return Some(val);
+        }
+        rest = &after[1..];
+    }
+    if let Some(pos) = find_ignore_ascii_case(desc, "default:") {
+        let preceded_by_ident_or_delim = pos > 0
+            && matches!(
+                desc.as_bytes()[pos - 1],
+                b'[' | b'(' | b'a'..=b'z' | b'A'..=b'Z' | b'_'
+            );
+        if !preceded_by_ident_or_delim {
+            let after = desc[pos + "default:".len()..].trim_start();
+            let end = find_allowed_values_end(after);
+            let val = after[..end]
+                .trim()
+                .trim_end_matches(['.', ',', ';', ')'])
+                .trim_matches('"')
+                .trim_matches('\'');
+            if !val.is_empty() && val.len() <= 64 {
+                return Some(val);
+            }
+        }
     }
     None
 }
 
 fn populate_flag_metadata(entry: &mut Entry) {
     let has_bracket = entry.desc.contains('[');
-    if !has_bracket && !entry.desc.contains("Allowed values:") {
+    let has_paren_default = find_ignore_ascii_case(&entry.desc, "(default ").is_some();
+    let has_default_colon = find_ignore_ascii_case(&entry.desc, "default:").is_some();
+    let has_allowed = find_ignore_ascii_case(&entry.desc, "allowed values:").is_some();
+    if !has_bracket && !has_allowed && !has_paren_default && !has_default_colon {
         return;
     }
 
@@ -603,7 +672,7 @@ fn populate_flag_metadata(entry: &mut Entry) {
         }
     }
 
-    if has_bracket {
+    if has_bracket || has_paren_default || has_default_colon {
         if let Some(def_val) = extract_default_value_slice(&entry.desc) {
             if !def_val.is_empty()
                 && def_val.len() <= 128
@@ -672,10 +741,11 @@ fn flush_positional_subcommands(
     pending: &mut Vec<String>,
     pending_set: &mut HashSet<String>,
     subcmds: &mut Vec<Entry>,
+    flags_len: usize,
     seen: &mut HashSet<String>,
 ) {
     for cmd in pending.drain(..) {
-        if subcmds.len() >= MAX_HELP_ENTRIES {
+        if subcmds.len() + flags_len >= MAX_HELP_ENTRIES {
             break;
         }
         try_push_subcmd_entry(subcmds, seen, &cmd, "", "");
@@ -697,20 +767,20 @@ pub(super) fn parse_cli_help(help_text: &str) -> Vec<Entry> {
 
     let re_sec_sub = cached_regex(
         &RE_SECTION_SUBCMD,
-        r"^\s{2,10}([a-zA-Z0-9][a-zA-Z0-9_-]*)(?::|,\s*([a-zA-Z0-9][a-zA-Z0-9_-]*))?(?:\s{2,}|\t|\s*:\s+)(.+)$",
+        r"^\s{2,10}([a-zA-Z0-9][a-zA-Z0-9_.-]*(?::[a-zA-Z0-9_.-]+)*)(?::|,\s*([a-zA-Z0-9][a-zA-Z0-9_.-]*(?::[a-zA-Z0-9_.-]+)*(?:,\s*[a-zA-Z0-9][a-zA-Z0-9_.-]*(?::[a-zA-Z0-9_.-]+)*)*))?(?:\s{2,}|\t|\s*:\s+)(.+)$",
     );
     let re_sec_sub_header = cached_regex(
         &RE_SECTION_SUBCMD_HEADER,
-        r"^\s{2,6}([a-zA-Z0-9][a-zA-Z0-9_-]{1,24})(?:,\s*([a-zA-Z0-9][a-zA-Z0-9_-]*))?:?\s*$",
+        r"^\s{2,6}([a-zA-Z0-9][a-zA-Z0-9_.-]*(?::[a-zA-Z0-9_.-]+)*)(?:,\s*([a-zA-Z0-9][a-zA-Z0-9_.-]*(?::[a-zA-Z0-9_.-]+)*))?:?\s*$",
     );
 
     let re_sec_flag = cached_regex(
         &RE_SECTION_FLAG,
-        r"^\s{1,10}(?:(-[a-zA-Z0-9\?])(?:\s+(?:<[^>]+>|\[[^\]]+\]|\{[^}]+\}|[A-Za-z0-9_-]+)\s*(?:,|\|)|,?\s*(?:\||,)?)\s*)?(--(?:\[no-\])?[a-zA-Z0-9][a-zA-Z0-9_\.-]*|-[a-zA-Z][a-zA-Z0-9_\.-]*|-[a-zA-Z0-9\?])(?:[ =]([^\s].*?)|(\[[^\]]+\]))?(?:\s{2,}|\t)(.+)$",
+        r"^\s{1,10}(?:(-[a-zA-Z0-9\?])(?:\s+(?:<[^>]+>|\[[^\]]+\]|\{[^}]+\}|[A-Za-z0-9_-]+)\s*(?:,|\|)|,?\s*(?:\||,)?)\s*)?(--(?:\[no-\])?[a-zA-Z0-9][a-zA-Z0-9_\.-]*|-[a-zA-Z][a-zA-Z0-9_\.-]*|-[a-zA-Z0-9\?])(?:([ =])([^\s].*?)|(\[[^\]]+\]))?(?:\s{2,}|\t|:\s+)(.+)$",
     );
     let re_sec_flag_header = cached_regex(
         &RE_SECTION_FLAG_HEADER,
-        r"^\s{1,10}(?:(-[a-zA-Z0-9\?])(?:\s+(?:<[^>]+>|\[[^\]]+\]|\{[^}]+\}|[A-Za-z0-9_-]+)\s*(?:,|\|)|,?\s*(?:\||,)?)\s*)?(--(?:\[no-\])?[a-zA-Z0-9][a-zA-Z0-9_\.-]*|-[a-zA-Z][a-zA-Z0-9_\.-]*|-[a-zA-Z0-9\?])(?: (<[^>]+>|\[[^\]]+\]|\{[^}]+\}|[A-Z][A-Z0-9_.-]*|[a-z][a-z0-9_.-]*)|=([^\s]+)|(\[[^\]]+\]))?\s*$",
+        r"^\s{1,10}(?:(-[a-zA-Z0-9\?])(?:\s+(?:<[^>]+>|\[[^\]]+\]|\{[^}]+\}|[A-Za-z0-9_-]+)\s*(?:,|\|)|,?\s*(?:\||,)?)\s*)?(--(?:\[no-\])?[a-zA-Z0-9][a-zA-Z0-9_\.-]*|-[a-zA-Z][a-zA-Z0-9_\.-]*|-[a-zA-Z0-9\?])(?: (<[^>]+>|\[[^\]]+\]|\{[^}]+\}|[A-Z][A-Z0-9_.-]*|[a-z][a-z0-9_.-]*)|=([^\s]+)|(\[[^\]]+\]))?:?\s*$",
     );
 
     let bounded_help = truncate_utf8_prefix(help_text, MAX_HELP_BYTES);
@@ -747,13 +817,22 @@ pub(super) fn parse_cli_help(help_text: &str) -> Vec<Entry> {
         if trimmed.is_empty() {
             continue;
         }
-        if unwrapped_box.is_none() && trimmed.len() <= 256 && !trimmed.starts_with('-') {
+        let line_indent = leading_ws_count(line);
+        let skip_header_for_active_cont = active_item
+            .as_ref()
+            .is_some_and(|(_, _, item_indent, _)| line_indent > *item_indent);
+        if unwrapped_box.is_none()
+            && !skip_header_for_active_cont
+            && trimmed.len() <= 256
+            && !trimmed.starts_with('-')
+        {
             if let Some(sec) = classify_section_header(line) {
                 if current_sec == HelpSection::Positional {
                     flush_positional_subcommands(
                         &mut positional_subcmds,
                         &mut positional_subcmd_set,
                         &mut subcmds,
+                        flags.len(),
                         &mut seen,
                     );
                 }
@@ -770,7 +849,6 @@ pub(super) fn parse_cli_help(help_text: &str) -> Vec<Entry> {
             continue;
         }
 
-        let line_indent = leading_ws_count(line);
         let at_entry_cap = subcmds.len() + flags.len() >= MAX_HELP_ENTRIES;
 
         match current_sec {
@@ -782,7 +860,7 @@ pub(super) fn parse_cli_help(help_text: &str) -> Vec<Entry> {
                     .first()
                     .is_some_and(u8::is_ascii_alphanumeric);
                 if within_cmd_col && first_is_alnum {
-                    let matched_sec_sub = if (2..=8).contains(&line_indent)
+                    let matched_sec_sub = if (2..=10).contains(&line_indent)
                         && (trimmed.contains(':')
                             || trimmed.contains('\t')
                             || has_two_adjacent_ws(trimmed))
@@ -888,7 +966,30 @@ pub(super) fn parse_cli_help(help_text: &str) -> Vec<Entry> {
                         .is_some_and(|&b| b == b'-' || b == b'?' || b.is_ascii_alphanumeric());
 
                 if looks_like_flag_line {
-                    let matched_sec_flag = if trimmed.contains('\t') || has_two_adjacent_ws(trimmed)
+                    // Handle Click/Typer compact toggle pair `--verbose/--no-verbose` before regex.
+                    if let Some((left, right_rest)) = trimmed.split_once("/--") {
+                        let left_flag = left.trim();
+                        if left_flag.starts_with("--") && !left_flag.contains(' ') {
+                            let mut right_parts = right_rest.splitn(2, |c: char| c.is_whitespace());
+                            let neg_tail = right_parts.next().unwrap_or("").trim();
+                            let desc = right_parts.next().map(str::trim).unwrap_or("");
+                            if !neg_tail.is_empty()
+                                && neg_tail
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                            {
+                                let neg_flag = format!("/--{neg_tail}");
+                                active_item = try_push_flag_entry(
+                                    &mut flags, &mut seen, "", left_flag, &neg_flag, desc,
+                                )
+                                .map(|idx| (HelpSection::Flags, idx, line_indent, 0));
+                                continue;
+                            }
+                        }
+                    }
+                    let matched_sec_flag = if trimmed.contains('\t')
+                        || has_two_adjacent_ws(trimmed)
+                        || trimmed.contains(": ")
                     {
                         re_sec_flag.and_then(|re| re.captures(line))
                     } else {
@@ -897,14 +998,35 @@ pub(super) fn parse_cli_help(help_text: &str) -> Vec<Entry> {
                     if let Some(caps) = matched_sec_flag {
                         let short = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
                         let raw_flag = caps.get(2).map(|m| m.as_str().trim()).unwrap_or("");
-                        let arg_hint = caps
-                            .get(3)
-                            .or_else(|| caps.get(4))
+                        let arg_sep = caps.get(3).map(|m| m.as_str()).unwrap_or("");
+                        let raw_arg_hint = caps
+                            .get(4)
+                            .or_else(|| caps.get(5))
                             .map(|m| m.as_str().trim())
                             .unwrap_or("");
-                        let desc = caps.get(5).map(|m| m.as_str().trim()).unwrap_or("");
+                        let raw_desc = caps.get(6).map(|m| m.as_str().trim()).unwrap_or("");
+                        let looks_like_metavar = raw_arg_hint.is_empty()
+                            || raw_arg_hint.starts_with('/')
+                            || is_short_flag_token(raw_arg_hint)
+                            || is_separated_metavar_token(raw_arg_hint)
+                            || raw_arg_hint
+                                .bytes()
+                                .all(|b| b.is_ascii_lowercase() || matches!(b, b'_' | b'-' | b'.'))
+                            || (raw_arg_hint.contains(['[', ']', '<', '>', '{', '}', '/'])
+                                && !raw_arg_hint.contains(' '));
+                        let (arg_hint, desc_owned) = if arg_sep == " " && !looks_like_metavar {
+                            // Single-space text with internal double space is description prose, not a metavar.
+                            ("", format!("{raw_arg_hint}  {raw_desc}"))
+                        } else {
+                            (raw_arg_hint.trim_end_matches(':'), raw_desc.to_string())
+                        };
                         active_item = try_push_flag_entry(
-                            &mut flags, &mut seen, short, raw_flag, arg_hint, desc,
+                            &mut flags,
+                            &mut seen,
+                            short,
+                            raw_flag,
+                            arg_hint,
+                            &desc_owned,
                         )
                         .map(|idx| (HelpSection::Flags, idx, line_indent, 0));
                         continue;
@@ -915,7 +1037,7 @@ pub(super) fn parse_cli_help(help_text: &str) -> Vec<Entry> {
                             .get(3)
                             .or_else(|| caps.get(4))
                             .or_else(|| caps.get(5))
-                            .map(|m| m.as_str().trim())
+                            .map(|m| m.as_str().trim().trim_end_matches(':'))
                             .unwrap_or("");
                         active_item = try_push_flag_entry(
                             &mut flags, &mut seen, short, raw_flag, arg_hint, "",
@@ -944,6 +1066,7 @@ pub(super) fn parse_cli_help(help_text: &str) -> Vec<Entry> {
             &mut positional_subcmds,
             &mut positional_subcmd_set,
             &mut subcmds,
+            flags.len(),
             &mut seen,
         );
     }
@@ -951,11 +1074,16 @@ pub(super) fn parse_cli_help(help_text: &str) -> Vec<Entry> {
     if !detected_sections || (subcmds.is_empty() && flags.is_empty()) {
         let re_long = cached_regex(
             &RE_LONG_FLAG_FALLBACK,
-            r"^\s{1,10}(?:(-[a-zA-Z0-9\?])(?:\s+(?:<[^>]+>|\[[^\]]+\]|[A-Za-z0-9_-]+)\s*(?:,|\|)|,?\s*(?:\||,)?)\s*)?(--(?:\[no-\])?[a-zA-Z0-9][a-zA-Z0-9_-]*)(?:[ =](<[^>]+>|\[[^\]]+\]|[A-Z][A-Z0-9_.-]*|[^\s\]]+\]?)|(\[[^\]]+\]))?(?:\s{2,}(.+))?$",
+            r"^\s{1,10}(?:(-[a-zA-Z0-9\?])(?:\s+(?:<[^>]+>|\[[^\]]+\]|\{[^}]+\}|[A-Za-z0-9_-]+)\s*(?:,|\|)|,?\s*(?:\||,)?)\s*)?(--(?:\[no-\])?[a-zA-Z0-9][a-zA-Z0-9_-]*)(?:[ =](<[^>]+>|\[[^\]]+\]|\{[^}]+\}|[A-Z][A-Z0-9_.-]*|[^\s\]]+\]?)|(\[[^\]]+\]))?(?:(?:\s{2,}|\t)(.+))?$",
         );
         let re_short = cached_regex(
             &RE_SHORT_FLAG_FALLBACK,
             r"^\s{1,10}(-[a-zA-Z][a-zA-Z0-9_\.-]*|-[a-zA-Z0-9\?])(?:[ =](<[^>]+>|\[[^\]]+\]|\{[^}]+\}|[A-Za-z][A-Za-z0-9_.-]*))?(?:\s{2,}|\t)(.+)$",
+        );
+        static RE_GO_FLAG_HEADER: OnceLock<Option<Regex>> = OnceLock::new();
+        let re_go_flag_hdr = cached_regex(
+            &RE_GO_FLAG_HEADER,
+            r"^\s{2,6}(-[a-zA-Z][a-zA-Z0-9_-]*)(?:\s+(string|int|int64|uint|uint64|float|float64|bool|duration|value))?\s*$",
         );
         let re_sub = cached_regex(
             &RE_SUBCMD_FALLBACK,
@@ -1018,6 +1146,26 @@ pub(super) fn parse_cli_help(help_text: &str) -> Vec<Entry> {
                         try_push_flag_entry(&mut flags, &mut seen, "", short, arg_hint, desc)
                             .map(|idx| (idx, line_indent, 0));
                     continue;
+                }
+
+                // Go `flag` package header-only lines (`  -addr string\n        listen address`).
+                if maybe_flag
+                    && trimmed.len() >= 2
+                    && trimmed
+                        .as_bytes()
+                        .get(1)
+                        .is_some_and(u8::is_ascii_alphabetic)
+                    && !trimmed.contains('\t')
+                    && !has_two_adjacent_ws(trimmed)
+                {
+                    if let Some(caps) = re_go_flag_hdr.and_then(|re| re.captures(line)) {
+                        let flag = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+                        let arg_hint = caps.get(2).map(|m| m.as_str().trim()).unwrap_or("");
+                        active_fallback_flag =
+                            try_push_flag_entry(&mut flags, &mut seen, "", flag, arg_hint, "")
+                                .map(|idx| (idx, line_indent, 0));
+                        continue;
+                    }
                 }
 
                 let matched_sub = if (2..=8).contains(&line_indent)
@@ -1909,5 +2057,82 @@ Hyper fast Audio and Video encoder
             assert_eq!(entry.kind, EntryKind::Param, "{param_flag} should be Param");
         }
         assert!(!ff_items.iter().any(|i| i.text == "-10"));
+    }
+
+    #[test]
+    fn test_cobra_colon_go_flag_click_toggle_prose_guard_subcmds_enums_and_defaults() {
+        // 1. Cobra/kubectl single-space colon descriptions + header-only =false: + indented continuation
+        let kubectl_help = r#"
+Options:
+    -o, --output='': Output format.
+        options:
+        json or yaml
+    -A, --all-namespaces=false:
+        List across all namespaces (default false)
+    --verbose Enable verbose output.  Useful for debugging.
+"#;
+        let k_items = parse_cli_help(kubectl_help);
+        let out_flag = k_items
+            .iter()
+            .find(|i| i.text == "--output")
+            .expect("--output");
+        assert!(out_flag.desc.contains("Output format"));
+        assert!(out_flag.desc.contains("json or yaml"));
+        let all_ns = k_items
+            .iter()
+            .find(|i| i.text == "--all-namespaces")
+            .expect("--all-namespaces");
+        assert!(all_ns.children.iter().any(|c| c.text == "false"));
+        let verbose = k_items
+            .iter()
+            .find(|i| i.text == "--verbose")
+            .expect("--verbose");
+        assert_eq!(verbose.kind, EntryKind::Flag);
+
+        // 2. Go `flag` output
+        let go_help = r#"
+Usage of ./tool:
+  -addr string
+        listen address (default ":8080")
+  -verbose
+        enable logging
+"#;
+        let go_items = parse_cli_help(go_help);
+        assert!(go_items
+            .iter()
+            .any(|i| i.text == "-addr" && i.kind == EntryKind::Param));
+        assert!(go_items
+            .iter()
+            .any(|i| i.text == "-verbose" && i.kind == EntryKind::Flag));
+
+        // 3. Click/Typer toggle pair without spaces
+        let click_help = "Options:\n  --color/--no-color  Enable color output.\n";
+        let c_items = parse_cli_help(click_help);
+        let color = c_items
+            .iter()
+            .find(|i| i.text == "--color")
+            .expect("--color");
+        assert_eq!(color.aliases, vec!["--no-color"]);
+
+        // 4. Namespaced/dotted subcommands + multi-alias + `<a|b>` enum + version-dotted Allowed values
+        let mixed = r#"
+Commands:
+  db:migrate            Run database migrations
+  cache.clear           Clear local cache
+  remove, rm, del       Remove an entry
+Options:
+  --fmt <json|yaml>     Output format
+  --tls TEXT            Allowed values: tls1.2, tls1.3. [possible values: tls1.2, tls1.3]
+"#;
+        let m_items = parse_cli_help(mixed);
+        assert!(m_items.iter().any(|i| i.text == "db:migrate"));
+        assert!(m_items.iter().any(|i| i.text == "cache.clear"));
+        assert!(m_items.iter().any(|i| i.text == "remove"));
+        let fmt = m_items.iter().find(|i| i.text == "--fmt").expect("--fmt");
+        assert!(fmt.children.iter().any(|c| c.text == "json"));
+        assert!(fmt.children.iter().any(|c| c.text == "yaml"));
+        let tls = m_items.iter().find(|i| i.text == "--tls").expect("--tls");
+        assert!(tls.children.iter().any(|c| c.text == "tls1.2"));
+        assert!(tls.children.iter().any(|c| c.text == "tls1.3"));
     }
 }
