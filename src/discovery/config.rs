@@ -368,6 +368,17 @@ pub struct KeybindingsConfig {
     pub bindings: Vec<(KeyChord, BindableAction)>,
 }
 
+fn normalize_chord_modifiers(code: KeyCode, modifiers: KeyModifiers) -> KeyModifiers {
+    match code {
+        // Shifted punctuation/symbols (such as `|`, `?`, `+`) already encode Shift in the char,
+        // while terminals vary on whether they also attach KeyModifiers::SHIFT.
+        KeyCode::Char(c) if !c.is_alphanumeric() && !c.is_whitespace() => {
+            modifiers - KeyModifiers::SHIFT
+        }
+        _ => modifiers,
+    }
+}
+
 impl KeybindingsConfig {
     /// Resolves a terminal `KeyEvent` against custom `[keybindings]` overrides (last match wins).
     pub fn resolve(&self, key: KeyEvent) -> Option<BindableAction> {
@@ -385,10 +396,14 @@ impl KeybindingsConfig {
             }
             other => other,
         };
+        let norm_key_mods = normalize_chord_modifiers(norm_code, key.modifiers);
         self.bindings
             .iter()
             .rev()
-            .find(|(chord, _)| chord.code == norm_code && chord.modifiers == key.modifiers)
+            .find(|(chord, _)| {
+                chord.code == norm_code
+                    && normalize_chord_modifiers(chord.code, chord.modifiers) == norm_key_mods
+            })
             .map(|(_, action)| *action)
     }
 }
@@ -1568,5 +1583,71 @@ toggle_inspector = "ctrl+badkey"
         assert_eq!(bad_cfg.ui.min_height, None);
         assert_eq!(bad_cfg.ui.effective_min_height(), 15);
         assert_eq!(bad_diags.len(), 5);
+    }
+
+    #[test]
+    fn test_keybindings_resolve_normalizes_shifted_punctuation_only() {
+        let (cfg, diags) = parse_user_config_toml_with_diagnostics(
+            r#"
+[keybindings]
+chain_pipeline = ["alt+|", "alt++"]
+toggle_inspector = "alt+?"
+confirm = "alt+a"
+accept_token = "shift+space"
+"#,
+        );
+        assert!(diags.is_empty(), "unexpected diags: {diags:?}");
+
+        // Shifted punctuation matches both ALT and ALT|SHIFT
+        assert_eq!(
+            cfg.keybindings
+                .resolve(KeyEvent::new(KeyCode::Char('|'), KeyModifiers::ALT)),
+            Some(BindableAction::ChainPipeline)
+        );
+        assert_eq!(
+            cfg.keybindings.resolve(KeyEvent::new(
+                KeyCode::Char('|'),
+                KeyModifiers::ALT | KeyModifiers::SHIFT
+            )),
+            Some(BindableAction::ChainPipeline)
+        );
+        assert_eq!(
+            cfg.keybindings.resolve(KeyEvent::new(
+                KeyCode::Char('+'),
+                KeyModifiers::ALT | KeyModifiers::SHIFT
+            )),
+            Some(BindableAction::ChainPipeline)
+        );
+        assert_eq!(
+            cfg.keybindings.resolve(KeyEvent::new(
+                KeyCode::Char('?'),
+                KeyModifiers::ALT | KeyModifiers::SHIFT
+            )),
+            Some(BindableAction::ToggleInspector)
+        );
+
+        // Alphabetic and whitespace chords keep SHIFT distinct
+        assert_eq!(
+            cfg.keybindings
+                .resolve(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT)),
+            Some(BindableAction::Confirm)
+        );
+        assert_eq!(
+            cfg.keybindings.resolve(KeyEvent::new(
+                KeyCode::Char('A'),
+                KeyModifiers::ALT | KeyModifiers::SHIFT
+            )),
+            None
+        );
+        assert_eq!(
+            cfg.keybindings
+                .resolve(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::SHIFT)),
+            Some(BindableAction::AcceptToken)
+        );
+        assert_eq!(
+            cfg.keybindings
+                .resolve(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)),
+            None
+        );
     }
 }

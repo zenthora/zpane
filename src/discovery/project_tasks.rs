@@ -823,9 +823,25 @@ pub(super) fn discover_project_task_specs(dir: &Path) -> Vec<Entry> {
             None,
             npm_scripts.clone(),
         ));
-        bun_children.extend(npm_scripts);
+        bun_children.extend(npm_scripts.clone());
         bun.children = bun_children;
         specs.push(bun);
+
+        let mut yarn = Entry::new(
+            "yarn",
+            "yarn",
+            EntryKind::Cli,
+            "Project scripts (package.json)",
+        );
+        let mut yarn_children = Vec::with_capacity(1 + npm_scripts.len());
+        yarn_children.push(build_run_subcmd(
+            "Run a package.json script",
+            None,
+            npm_scripts.clone(),
+        ));
+        yarn_children.extend(npm_scripts);
+        yarn.children = yarn_children;
+        specs.push(yarn);
     }
 
     let mise_tasks = load_mise_toml_tasks(dir);
@@ -877,7 +893,7 @@ pub(super) fn project_task_entries_for_chain(dir: &Path, chain: &[&str]) -> Vec<
         {
             load_package_json_scripts(dir)
         }
-        ("pnpm" | "bun", 1) => {
+        ("pnpm" | "bun" | "yarn", 1) => {
             let scripts = load_package_json_scripts(dir);
             if scripts.is_empty() {
                 Vec::new()
@@ -892,7 +908,7 @@ pub(super) fn project_task_entries_for_chain(dir: &Path, chain: &[&str]) -> Vec<
                 out
             }
         }
-        ("pnpm" | "bun", 2) if chain[1].eq_ignore_ascii_case("run") => {
+        ("pnpm" | "bun" | "yarn", 2) if chain[1].eq_ignore_ascii_case("run") => {
             load_package_json_scripts(dir)
         }
         ("mise", 1) => {
@@ -1084,7 +1100,7 @@ RUST_BACKTRACE = "1"
         assert_eq!(npm_script_names, vec!["build:prod", "dev", "test"]);
         assert!(npm.walk_chain(&["run-script"]).is_some());
 
-        for pm in ["pnpm", "bun"] {
+        for pm in ["pnpm", "bun", "yarn"] {
             let entry = specs.iter().find(|e| e.text == pm).expect("pm spec");
             assert!(entry.children.iter().any(|c| c.text == "dev"));
             assert!(entry.children.iter().any(|c| c.text == "build:prod"));
@@ -1125,6 +1141,16 @@ RUST_BACKTRACE = "1"
                 .collect::<Vec<_>>(),
             vec!["build:prod", "dev", "test"]
         );
+        assert_eq!(
+            project_task_entries_for_chain(&dir, &["yarn", "run"])
+                .iter()
+                .map(|e| e.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["build:prod", "dev", "test"]
+        );
+        assert!(project_task_entries_for_chain(&dir, &["yarn"])
+            .iter()
+            .any(|e| e.text == "dev"));
         assert_eq!(
             project_task_entries_for_chain(&dir, &["mise", "run"])
                 .iter()
