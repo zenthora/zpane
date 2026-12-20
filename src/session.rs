@@ -16,7 +16,7 @@ use crate::shell::{
 };
 pub use crate::shell::{split_pipeline_prefix, tokenize_shell_words};
 use crate::ui::{
-    compute_anchor_row, expanded_inspector_max_scroll, render_frame_anchored,
+    expanded_inspector_max_scroll, reconcile_inline_anchor, render_frame_anchored,
     resolve_inline_height, RenderState, Viewport,
 };
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -614,6 +614,13 @@ impl CommandLine {
     ) -> String {
         let mut active = self.assemble_active(active_pane, p1, p2, p3, pane3_filter, dialect);
         if let Some(ref suffix) = self.trailing_suffix {
+            if !active.is_empty()
+                && !active.ends_with(char::is_whitespace)
+                && !suffix.starts_with(char::is_whitespace)
+                && !suffix.starts_with(['|', ';', '&', '>', '<', ')'])
+            {
+                active.push(' ');
+            }
             active.push_str(suffix);
         }
         active
@@ -1543,14 +1550,18 @@ impl<I: Introspect> MillerSession<I> {
     pub fn handle_terminal_event(&mut self, ev: Event) -> SessionOutcome {
         match ev {
             Event::Resize(w, h) => {
-                if let Some(inline_rows) =
-                    resolve_inline_height(h as usize, self.height_spec, self.min_height)
-                {
-                    let base_anchor = self.anchor_row.or(self.last_inline_anchor).unwrap_or(1);
-                    let next_anchor = compute_anchor_row(base_anchor, h as usize, inline_rows);
-                    self.anchor_row = Some(next_anchor);
-                    self.last_inline_anchor = Some(next_anchor);
-                    let next = self.viewport.resized_inline(w, inline_rows);
+                let reconciled =
+                    resolve_inline_height(h as usize, self.height_spec, self.min_height).and_then(
+                        |inline_rows| {
+                            let base_anchor =
+                                self.anchor_row.or(self.last_inline_anchor).unwrap_or(1);
+                            reconcile_inline_anchor(base_anchor, h as usize, inline_rows)
+                        },
+                    );
+                if let Some((anchor, eff_height)) = reconciled {
+                    self.anchor_row = Some(anchor);
+                    self.last_inline_anchor = Some(anchor);
+                    let next = self.viewport.resized_inline(w, eff_height);
                     self.apply(UserAction::Resize(next.width, next.height))
                 } else {
                     self.anchor_row = None;
@@ -2062,7 +2073,13 @@ impl<I: Introspect> MillerSession<I> {
 
     fn chain_pipeline(&mut self) {
         if self.cmd.tokens().is_empty() {
-            return;
+            let can_pipe_p1 = self.active_pane == Pane::First
+                && self
+                    .selected_entry(Pane::First)
+                    .is_some_and(|e| !e.is_loading() && is_safe_entry_for_emit(e, self.dialect));
+            if !can_pipe_p1 {
+                return;
+            }
         }
         let assembled = self.cmd.assemble_active(
             self.active_pane,
@@ -5152,6 +5169,9 @@ confirm = "ctrl+y"
             Some(UserAction::ChainPipeline)
         );
 
+        let env_scope = Entry::scope_root("$", "$ENV", EntryKind::Env, "Env vars");
+        let ps = Entry::new("ps", "ps", EntryKind::Cli, "Processes");
+        let hist = Entry::new("ls -la", "ls -la", EntryKind::History, "History");
         let mut git = Entry::new("git", "git", EntryKind::Cli, "Git");
         git.children = vec![Entry::new("status", "status", EntryKind::Subcmd, "Status")];
         let mut grep = Entry::new("grep", "grep", EntryKind::Cli, "Search");
@@ -5160,44 +5180,64 @@ confirm = "ctrl+y"
         wc.children = vec![Entry::new("-l", "-l", EntryKind::Flag, "Lines")];
 
         let mut session = MillerSession::new(
-            vec![git, grep, wc],
+            vec![env_scope, ps, hist, git, grep, wc],
             FakeIntrospector::empty(),
             "",
             Viewport::new(110, 14),
             ShellDialect::Posix,
         );
 
-        // No-op when active segment has no committed tokens yet.
+        // No-op when Pane 1 highlights a non-emittable Scope Root (`$`).
         session.apply(UserAction::ChainPipeline);
         assert_eq!(session.view().active_pane, Pane::First);
-        assert_eq!(session.command_line(), "git");
+        assert_eq!(session.command_line(), "");
+
+        // Zero-argument command highlighted in Pane 1 (`ps`) pipes directly without stepping into Pane 2.
+        session.apply(UserAction::MoveDown); // ps
+        session.apply(UserAction::ChainPipeline);
+        assert_eq!(session.view().active_pane, Pane::First);
+        assert_eq!(session.command_line(), "ps |");
+
+        // Second immediate ChainPipeline on the reset Scope Root is a safe no-op.
+        session.apply(UserAction::ChainPipeline);
+        assert_eq!(session.command_line(), "ps |");
+
+        // Backspace undoes the `ps |` pipeline boundary back to `ps`, then pops `ps`.
+        session.apply(UserAction::Backspace);
+        assert_eq!(session.command_line(), "ps");
+        session.apply(UserAction::Backspace);
+        assert_eq!(session.view().active_pane, Pane::First);
+
+        // History entry in Pane 1 can also be piped directly via Ctrl+O.
+        session.apply(UserAction::MoveDown); // ls -la (cursor stayed on ps after Backspace)
+        session.apply(UserAction::ChainPipeline);
+        assert_eq!(session.command_line(), "ls -la |");
+        session.apply(UserAction::Backspace); // restores `ls -la`
+        session.apply(UserAction::Backspace); // pops `-la`
+        session.apply(UserAction::Backspace); // pops `ls`
 
         // Build `git status` and chain into pipeline stage 2.
+        session.panes[0].select_first_matching(|e| e.text == "git");
         session.apply(UserAction::StepRight); // Pane 2: status
         assert_eq!(session.command_line(), "git status");
         session.apply(UserAction::ChainPipeline);
         assert_eq!(session.view().active_pane, Pane::First);
         assert!(session.view().subcmd_chain.is_empty());
-        assert_eq!(session.command_line(), "git status | git");
-
-        // Second immediate ChainPipeline with empty stage-2 tokens is a safe no-op.
-        session.apply(UserAction::ChainPipeline);
-        assert_eq!(session.command_line(), "git status | git");
+        assert_eq!(session.command_line(), "git status |");
 
         // Build `grep -i` in stage 2 and chain stage 3 `wc -l`.
-        session.apply(UserAction::MoveDown); // grep
+        session.panes[0].select_first_matching(|e| e.text == "grep");
         session.apply(UserAction::StepRight); // Pane 2: -i
         session.apply(UserAction::AcceptToken); // commits -i
         assert_eq!(session.command_line(), "git status | grep -i");
 
         session.apply(UserAction::ChainPipeline);
         assert_eq!(session.view().active_pane, Pane::First);
-        session.apply(UserAction::MoveDown); // grep
-        session.apply(UserAction::MoveDown); // wc
+        session.panes[0].select_first_matching(|e| e.text == "wc");
         session.apply(UserAction::StepRight); // Pane 2: -l
         assert_eq!(session.command_line(), "git status | grep -i | wc -l");
 
-        // Backspace pops `wc` back to empty stage 3 (`git status | grep -i | ...`),
+        // Backspace pops `wc` back to empty stage 3 (`git status | grep -i |`),
         // then next Backspace undoes the pipeline boundary back to `git status | grep -i`.
         session.apply(UserAction::Backspace); // pops `wc`
         assert_eq!(session.view().active_pane, Pane::First);
@@ -5636,6 +5676,39 @@ confirm = "ctrl+y"
         .with_cursor_offset(0);
         assert_eq!(zero.command_line(), "rg && cargo test");
 
+        // Cursor at offset 0 before a command inserts a separating space (e.g. prepending `sudo`),
+        // while operator-prefixed suffixes or empty active prefixes do not add extra spaces.
+        let sudo = Entry::new("sudo", "sudo", EntryKind::Cli, "Run as superuser");
+        let prepend = MillerSession::new(
+            vec![sudo.clone()],
+            FakeIntrospector::empty(),
+            "git status",
+            Viewport::new(120, 30),
+            ShellDialect::Posix,
+        )
+        .with_cursor_offset(0);
+        assert_eq!(prepend.command_line(), "sudo git status");
+
+        let op_adjacent = MillerSession::new(
+            vec![rg.clone()],
+            FakeIntrospector::empty(),
+            "| wc -l",
+            Viewport::new(120, 30),
+            ShellDialect::Posix,
+        )
+        .with_cursor_offset(0);
+        assert_eq!(op_adjacent.command_line(), "rg| wc -l");
+
+        let scope_empty_active = MillerSession::new(
+            vec![Entry::scope_root("$", "$ENV", EntryKind::Env, "Env")],
+            FakeIntrospector::empty(),
+            "git status",
+            Viewport::new(120, 30),
+            ShellDialect::Posix,
+        )
+        .with_cursor_offset(0);
+        assert_eq!(scope_empty_active.command_line(), "git status");
+
         let empty = MillerSession::new(
             vec![rg.clone()],
             FakeIntrospector::empty(),
@@ -5676,11 +5749,11 @@ confirm = "ctrl+y"
             Viewport::inline_for_terminal_size(100, 120, 18),
             ShellDialect::Posix,
         )
-        .with_inline_layout(Some(HeightSpec::Percent(45)), 15, Some(23));
+        .with_inline_layout(Some(HeightSpec::Percent(45)), 15, Some(15));
 
-        assert_eq!(session.anchor_row(), Some(23));
+        assert_eq!(session.anchor_row(), Some(15));
         let initial_frame = session.render();
-        assert!(initial_frame.starts_with("\x1b[?2026h\x1b[23;1H"));
+        assert!(initial_frame.starts_with("\x1b[?2026h\x1b[15;1H"));
 
         // Expand F1 Inspector and scroll to bottom at compact height 18
         session.apply(UserAction::ToggleInspector);
@@ -5688,26 +5761,28 @@ confirm = "ctrl+y"
         let scrolled = session.view().inspector_scroll;
         assert!(scrolled > 0);
 
-        // Shrink terminal from 40 to 28 rows: 45% -> 12 rows, anchor clamps to 28 - 12 + 1 = 17
+        // Shrink terminal from 40 to 28 rows: 45% -> 12 rows; 28 - 15 + 1 = 14 >= 12,
+        // so anchor stays fixed at 15 (never moves upward into prompt/scrollback).
         session.handle_terminal_event(Event::Resize(80, 28));
         assert_eq!(session.view().viewport, Viewport::new(79, 12));
-        assert_eq!(session.anchor_row(), Some(17));
+        assert_eq!(session.anchor_row(), Some(15));
         let compact_frame = session.render();
-        assert!(compact_frame.starts_with("\x1b[?2026h\x1b[17;1H"));
+        assert!(compact_frame.starts_with("\x1b[?2026h\x1b[15;1H"));
         assert!(!compact_frame.contains("\x1b[H"));
 
-        // Shrink below min_height (15): falls back to full screen (anchor_row = None)
-        session.handle_terminal_event(Event::Resize(80, 14));
+        // Shrink terminal to 25 rows: 25 - 15 + 1 = 11 < MIN_HEIGHT (12), so fall back to full screen
+        // instead of shifting anchor_row upward.
+        session.handle_terminal_event(Event::Resize(80, 25));
         assert_eq!(session.anchor_row(), None);
-        assert_eq!(session.view().viewport, Viewport::new(79, 13));
+        assert_eq!(session.view().viewport, Viewport::new(79, 24));
         let fallback_frame = session.render();
         assert!(fallback_frame.starts_with("\x1b[?2026h\x1b[H"));
 
-        // Grow back above min_height (40 rows): restores inline mode (18 rows) and clamps anchor
+        // Grow back to 40 rows: restores inline mode (18 rows) at the preserved anchor_row 15
         session.handle_terminal_event(Event::Resize(100, 40));
         assert_eq!(session.view().viewport, Viewport::new(99, 18));
-        assert_eq!(session.anchor_row(), Some(17));
+        assert_eq!(session.anchor_row(), Some(15));
         let restored_frame = session.render();
-        assert!(restored_frame.starts_with("\x1b[?2026h\x1b[17;1H"));
+        assert!(restored_frame.starts_with("\x1b[?2026h\x1b[15;1H"));
     }
 }

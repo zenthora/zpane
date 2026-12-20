@@ -385,26 +385,53 @@ pub fn compute_anchor_row(cursor_row: usize, term_rows: usize, height_rows: usiz
     cursor_row.max(1).min(max_anchor)
 }
 
-/// Builds the VT escape sequence that reserves `height_rows` below the current prompt
-/// without entering the alternate screen buffer, leaving the cursor at `(anchor_row, 1)`.
+/// Reconciles an active inline `anchor_row` after a terminal resize to `term_rows`
+/// without ever shifting `anchor_row` upward into the prompt or scrollback above it.
+///
+/// Returns `Some((anchor_row, effective_height))` when at least [`Viewport::MIN_HEIGHT`]
+/// rows remain from `anchor_row` to `term_rows`; otherwise returns `None` so the caller
+/// falls back cleanly to [`DisplayMode::FullAltScreen`].
+pub fn reconcile_inline_anchor(
+    anchor_row: usize,
+    term_rows: usize,
+    requested_height: usize,
+) -> Option<(usize, usize)> {
+    let anchor = anchor_row.max(1);
+    if anchor > term_rows {
+        return None;
+    }
+    let available = term_rows - anchor + 1;
+    let effective_height = requested_height.min(available);
+    (effective_height >= Viewport::MIN_HEIGHT).then_some((anchor, effective_height))
+}
+
+/// Builds the VT escape sequence that reserves `height_rows` strictly below the current prompt
+/// row without entering the alternate screen buffer, leaving the cursor at `(anchor_row, 1)`.
 pub fn inline_reserve_sequence(height_rows: usize) -> String {
-    let down = height_rows.saturating_sub(1);
-    let mut seq = String::with_capacity(down + 16);
+    let lines = height_rows.max(1);
+    let up = lines.saturating_sub(1);
+    let mut seq = String::with_capacity(lines + 16);
     seq.push('\r');
-    for _ in 0..down {
+    for _ in 0..lines {
         seq.push('\n');
     }
-    if down > 0 {
-        let _ = write!(seq, "\x1b[{down}A");
+    if up > 0 {
+        let _ = write!(seq, "\x1b[{up}A");
     }
     seq.push_str("\x1b[?25l");
     seq
 }
 
 /// Builds the VT escape sequence that clears only the reserved inline region from
-/// `anchor_row` downward and restores cursor position and visibility.
+/// `anchor_row` downward, returns the cursor to the prompt row above `anchor_row`
+/// (when `anchor_row > 1`), and restores cursor visibility.
 pub fn inline_cleanup_sequence(anchor_row: usize) -> String {
-    format!("\x1b[{};1H\x1b[J\x1b[?25h", anchor_row.max(1))
+    let anchor = anchor_row.max(1);
+    if anchor > 1 {
+        format!("\x1b[{anchor};1H\x1b[J\x1b[{};1H\x1b[?25h", anchor - 1)
+    } else {
+        "\x1b[1;1H\x1b[J\x1b[?25h".to_string()
+    }
 }
 
 fn display_width_sanitized(s: &str) -> usize {
@@ -3387,6 +3414,14 @@ mod tests {
         assert_eq!(compute_anchor_row(35, 40, 18), 23);
         assert_eq!(compute_anchor_row(40, 40, 18), 23);
         assert_eq!(compute_anchor_row(20, 20, 20), 1);
+
+        // Resize reconciliation never moves anchor_row upward and falls back below MIN_HEIGHT
+        assert_eq!(reconcile_inline_anchor(11, 30, 15), Some((11, 15)));
+        assert_eq!(reconcile_inline_anchor(11, 24, 15), Some((11, 14)));
+        assert_eq!(reconcile_inline_anchor(11, 22, 15), Some((11, 12)));
+        assert_eq!(reconcile_inline_anchor(11, 21, 15), None);
+        assert_eq!(reconcile_inline_anchor(16, 25, 12), None);
+        assert_eq!(reconcile_inline_anchor(30, 25, 12), None);
     }
 
     #[test]
@@ -3396,12 +3431,13 @@ mod tests {
         assert!(!reserve.contains("\x1b[?1049l"));
         assert!(!reserve.contains("\x1b[2J"));
         assert!(!reserve.contains("\x1b[H"));
-        assert_eq!(reserve.matches('\n').count(), 14);
+        assert_eq!(reserve.matches('\n').count(), 15);
         assert!(reserve.contains("\x1b[14A"));
         assert!(reserve.contains("\x1b[?25l"));
 
         let cleanup = inline_cleanup_sequence(16);
-        assert_eq!(cleanup, "\x1b[16;1H\x1b[J\x1b[?25h");
+        assert_eq!(cleanup, "\x1b[16;1H\x1b[J\x1b[15;1H\x1b[?25h");
+        assert_eq!(inline_cleanup_sequence(1), "\x1b[1;1H\x1b[J\x1b[?25h");
         assert!(!cleanup.contains("\x1b[?1049l"));
         assert!(!cleanup.contains("\x1b[2J"));
 
