@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.1] - 2026-12-20
+
+### Bug Fixes
+
+- *(pwsh)* Isolate help worker, fix MAML/type parsing, UTF-8 encoding, and timeout hangs (#11)
+- *(session)* Support 0-arg pipeline chaining, cursor suffix spacing, inline prompt anchoring, and shell init fixes (#12)
+- *(discovery)* Guard HISTFILE to POSIX, fix PS path lists, $GIT_BRANCH, project tasks, and shifted keybindings (#13)
+- *(discovery)* Align doctor spec diagnostics and harden YAML, carapace, and CLI flag parsers (#14)
+
+### Miscellaneous Tasks
+
+- *(release)* Test Nushell init in CI, fail loudly on release source fetch, pin Actions, and sync docs (#15)
+
 ## [0.6.0] - 2026-11-21
 
 ### Features
@@ -35,6 +48,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - *(release)* Add PR CI matrix, macOS and Linux arm64 packages, and package manager support
 - *(release)* Bump version to 0.6.0 and update CHANGELOG.md
+- *(release)* Refresh CHANGELOG.md for v0.6.0
 - *(release)* Refresh CHANGELOG.md for v0.6.0
 
 ## [0.5.2] - 2026-11-17
