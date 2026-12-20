@@ -468,7 +468,7 @@ fn parse_carapace_flag_if_new<'a>(
 
     let mut takes_arg = false;
     while let Some(last) = trimmed.chars().last() {
-        if matches!(last, '=' | '?' | '*') {
+        if matches!(last, '=' | '?' | '*' | '!') {
             if matches!(last, '=' | '?') {
                 takes_arg = true;
             }
@@ -809,9 +809,36 @@ fn strip_yaml_comment(line: &str) -> &str {
     line
 }
 
+fn block_scalar_opener_indent(indent: usize, cleaned: &str) -> Option<usize> {
+    if is_seq_item(cleaned) {
+        let after_dash_raw = &cleaned[1..];
+        let spaces = after_dash_raw.bytes().take_while(|b| *b == b' ').count();
+        let after_dash = after_dash_raw[spaces..].trim();
+        if is_block_scalar(after_dash).is_some() {
+            return Some(indent);
+        }
+        if let Some(colon) = find_mapping_colon(after_dash) {
+            let val_part = after_dash[colon + 1..].trim();
+            if is_block_scalar(val_part).is_some() {
+                return Some(indent + 1 + spaces);
+            }
+        }
+        return None;
+    }
+    if let Some(colon) = find_mapping_colon(cleaned) {
+        let val_part = cleaned[colon + 1..].trim();
+        if is_block_scalar(val_part).is_some() {
+            return Some(indent);
+        }
+    }
+    None
+}
+
 fn tokenize_yaml(input: &str) -> anyhow::Result<Vec<YamlLine<'_>>> {
     let est = (input.len() / 32).clamp(8, 512);
     let mut out = Vec::with_capacity(est);
+    let mut block_scalar_parent_indent: Option<usize> = None;
+
     for raw in input.lines() {
         if out.len() >= MAX_YAML_LINES {
             anyhow::bail!("YAML spec exceeds maximum allowed lines ({MAX_YAML_LINES})");
@@ -824,10 +851,27 @@ fn tokenize_yaml(input: &str) -> anyhow::Result<Vec<YamlLine<'_>>> {
         if rest.starts_with('\t') {
             anyhow::bail!("Tab indentation is not supported in YAML specs");
         }
+
+        if let Some(parent_indent) = block_scalar_parent_indent {
+            if rest.trim().is_empty() {
+                continue;
+            }
+            if indent > parent_indent {
+                // Inside a YAML block scalar (`|` / `>`), `#` is literal text, not a comment.
+                out.push(YamlLine {
+                    indent,
+                    text: rest.trim_end(),
+                });
+                continue;
+            }
+            block_scalar_parent_indent = None;
+        }
+
         let cleaned = strip_yaml_comment(rest).trim();
         if cleaned.is_empty() || cleaned == "---" || cleaned == "..." {
             continue;
         }
+        block_scalar_parent_indent = block_scalar_opener_indent(indent, cleaned);
         out.push(YamlLine {
             indent,
             text: cleaned,
@@ -1766,6 +1810,74 @@ commands:
             mixed_sep_cache.len(),
             4,
             "mixed separator and case Windows cache_dir/specs must deduplicate against %LOCALAPPDATA%: {mixed_sep_cache:?}"
+        );
+    }
+
+    #[test]
+    fn test_yaml_block_scalars_preserve_hashes_and_carapace_strips_required_bang() {
+        let yaml = r#"
+# Top-level comment (must be stripped)
+name: deployctl
+description: |
+  Deploy service bundles
+  # Keep this heading verbatim
+  Example: deployctl --env prod # inline hash preserved
+flags:
+  -e, --env!=: Target environment
+  --force!: Force deployment
+  --tag*!=: Repeatable required tag
+commands:
+  - name: run
+    description: >
+      Run task
+      # Keep folded hash
+      with arg # detail
+"#;
+
+        let entry = parse_spec_str("deployctl.yaml", yaml).expect("parse YAML spec");
+        assert_eq!(entry.text, "deployctl");
+        assert!(
+            entry.desc.contains("# Keep this heading verbatim"),
+            "missing hash line in literal block scalar: {:?}",
+            entry.desc
+        );
+        assert!(
+            entry.desc.contains("# inline hash preserved"),
+            "missing inline hash in literal block scalar: {:?}",
+            entry.desc
+        );
+
+        let env_flag = entry
+            .children
+            .iter()
+            .find(|c| c.text == "--env")
+            .expect("--env stripped of != suffix");
+        assert_eq!(env_flag.kind, EntryKind::Param);
+        assert_eq!(env_flag.aliases, vec!["-e"]);
+
+        let force_flag = entry
+            .children
+            .iter()
+            .find(|c| c.text == "--force")
+            .expect("--force stripped of ! suffix");
+        assert_eq!(force_flag.kind, EntryKind::Flag);
+
+        let tag_flag = entry
+            .children
+            .iter()
+            .find(|c| c.text == "--tag")
+            .expect("--tag stripped of *!= suffix");
+        assert_eq!(tag_flag.kind, EntryKind::Param);
+
+        let run_sub = entry
+            .children
+            .iter()
+            .find(|c| c.text == "run")
+            .expect("run subcommand");
+        assert!(
+            run_sub.desc.contains("# Keep folded hash") && run_sub.desc.contains("# detail"),
+            "folded block scalar must preserve hashes: {:?}",
+            run_sub.desc
         );
     }
 }

@@ -14,7 +14,7 @@ use super::project_tasks::detect_project_task_files;
 use super::specs::{parse_spec_str, spec_search_dirs_from, SpecDirEnv};
 use crate::sanitize::strip_escapes_and_controls_into;
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
@@ -189,11 +189,30 @@ pub struct LoadedSpecDiagnostics {
     pub command: String,
 }
 
-/// Declarative spec search directories and discovered valid spec files.
+/// Lower-precedence valid spec file shadowed by an earlier spec for the same command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ShadowedSpecDiagnostics {
+    pub file: String,
+    pub path: String,
+    pub command: String,
+    pub shadowed_by: String,
+}
+
+/// Declarative spec file that failed to parse while scanning spec search directories.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InvalidSpecDiagnostics {
+    pub file: String,
+    pub path: String,
+    pub error: String,
+}
+
+/// Declarative spec search directories, active loaded specs, shadowed duplicates, and parse errors.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SpecsDiagnostics {
     pub search_dirs: Vec<SpecDirDiagnostics>,
     pub loaded_files: Vec<LoadedSpecDiagnostics>,
+    pub shadowed_files: Vec<ShadowedSpecDiagnostics>,
+    pub invalid_files: Vec<InvalidSpecDiagnostics>,
 }
 
 /// Availability and resolved binary path of one external provider.
@@ -386,6 +405,9 @@ fn inspect_cli_cache(path: &Path, dialect: ShellDialect, now: SystemTime) -> Cli
 fn inspect_specs(search_dirs: &[PathBuf]) -> SpecsDiagnostics {
     let mut dir_reports = Vec::with_capacity(search_dirs.len());
     let mut loaded_files = Vec::new();
+    let mut shadowed_files = Vec::new();
+    let mut invalid_files = Vec::new();
+    let mut active_by_cmd: HashMap<String, String> = HashMap::new();
     let mut seen_canon_dirs = HashSet::new();
     let mut total_scanned = 0usize;
 
@@ -398,16 +420,36 @@ fn inspect_specs(search_dirs: &[PathBuf]) -> SpecsDiagnostics {
             let candidates = list_spec_files_in_dir(dir, remaining, &mut seen_canon_dirs);
             total_scanned = total_scanned.saturating_add(candidates.len());
             for (name, path, body) in candidates {
-                if let Ok(entry) = parse_spec_str(&name, &body) {
-                    let clean_file = sanitize_text(&name);
-                    let clean_path = sanitize_path(&path);
-                    let clean_cmd = sanitize_text(&entry.text);
-                    valid_files.push(clean_file.clone());
-                    loaded_files.push(LoadedSpecDiagnostics {
-                        file: clean_file,
-                        path: clean_path,
-                        command: clean_cmd,
-                    });
+                let clean_file = sanitize_text(&name);
+                let clean_path = sanitize_path(&path);
+                match parse_spec_str(&name, &body) {
+                    Ok(entry) => {
+                        let key = entry.text.to_ascii_lowercase();
+                        let clean_cmd = sanitize_text(&entry.text);
+                        valid_files.push(clean_file.clone());
+                        if let Some(winner_path) = active_by_cmd.get(&key) {
+                            shadowed_files.push(ShadowedSpecDiagnostics {
+                                file: clean_file,
+                                path: clean_path,
+                                command: clean_cmd,
+                                shadowed_by: winner_path.clone(),
+                            });
+                        } else {
+                            active_by_cmd.insert(key, clean_path.clone());
+                            loaded_files.push(LoadedSpecDiagnostics {
+                                file: clean_file,
+                                path: clean_path,
+                                command: clean_cmd,
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        invalid_files.push(InvalidSpecDiagnostics {
+                            file: clean_file,
+                            path: clean_path,
+                            error: sanitize_text(&err.to_string()),
+                        });
+                    }
                 }
             }
         }
@@ -422,6 +464,8 @@ fn inspect_specs(search_dirs: &[PathBuf]) -> SpecsDiagnostics {
     SpecsDiagnostics {
         search_dirs: dir_reports,
         loaded_files,
+        shadowed_files,
+        invalid_files,
     }
 }
 
@@ -776,8 +820,10 @@ pub fn format_doctor_human(report: &DoctorReport) -> String {
 
     let _ = writeln!(
         out,
-        "Declarative Specs: {} valid file(s) across {} search dir(s)",
+        "Declarative Specs: {} loaded, {} shadowed, {} invalid across {} search dir(s)",
         report.specs.loaded_files.len(),
+        report.specs.shadowed_files.len(),
+        report.specs.invalid_files.len(),
         report.specs.search_dirs.len()
     );
     for (idx, dir) in report.specs.search_dirs.iter().enumerate() {
@@ -799,6 +845,24 @@ pub fn format_doctor_human(report: &DoctorReport) -> String {
             "  Loaded     : {} ({})",
             sanitize_text(&spec.command),
             sanitize_text(&spec.path)
+        );
+    }
+    for spec in &report.specs.shadowed_files {
+        let _ = writeln!(
+            out,
+            "  Shadowed   : {} ({}, shadowed by {})",
+            sanitize_text(&spec.command),
+            sanitize_text(&spec.path),
+            sanitize_text(&spec.shadowed_by)
+        );
+    }
+    for spec in &report.specs.invalid_files {
+        let _ = writeln!(
+            out,
+            "  Invalid    : {} ({}): {}",
+            sanitize_text(&spec.file),
+            sanitize_text(&spec.path),
+            sanitize_text(&spec.error)
         );
     }
     let _ = writeln!(out);
@@ -1069,6 +1133,11 @@ toggle_inspector = "f2"
             "name: extra\ndescription: Extra tool\nflags:\n  --check: Check mode\n",
         )
         .unwrap();
+        fs::write(
+            carapace_specs.join("mytool.yaml"),
+            "name: mytool\ndescription: Shadowed lower-precedence spec\n",
+        )
+        .unwrap();
 
         // 4. Runtime context: git branch, shell history, project task files
         let workspace = root.join("workspace");
@@ -1150,7 +1219,10 @@ toggle_inspector = "f2"
         // Specs assertions (precedence order: zpane config -> carapace config -> legacy cache)
         assert_eq!(report.specs.search_dirs.len(), 3);
         assert_eq!(report.specs.search_dirs[0].valid_files, vec!["mytool.json"]);
-        assert_eq!(report.specs.search_dirs[1].valid_files, vec!["extra.yaml"]);
+        assert_eq!(
+            report.specs.search_dirs[1].valid_files,
+            vec!["extra.yaml", "mytool.yaml"]
+        );
         assert!(!report.specs.search_dirs[2].exists);
         let loaded_cmds: Vec<&str> = report
             .specs
@@ -1159,6 +1231,15 @@ toggle_inspector = "f2"
             .map(|s| s.command.as_str())
             .collect();
         assert_eq!(loaded_cmds, vec!["mytool", "extra"]);
+        assert_eq!(report.specs.shadowed_files.len(), 1);
+        assert_eq!(report.specs.shadowed_files[0].command, "mytool");
+        assert_eq!(report.specs.shadowed_files[0].file, "mytool.yaml");
+        assert!(report.specs.shadowed_files[0]
+            .shadowed_by
+            .ends_with("mytool.json"));
+        assert_eq!(report.specs.invalid_files.len(), 1);
+        assert_eq!(report.specs.invalid_files[0].file, "broken.json");
+        assert!(!report.specs.invalid_files[0].error.is_empty());
 
         // Provider assertions
         assert!(!report.providers.pwsh.available);
@@ -1204,6 +1285,8 @@ toggle_inspector = "f2"
         assert!(human.contains("cli_cache_posix.json: ok (1 entry/entries"));
         assert!(human.contains("Git Branch    : feat/doctor"));
         assert!(human.contains("package.json (2), justfile (1), Makefile (1), mise.toml (1)"));
+        assert!(human.contains("Shadowed   : mytool"));
+        assert!(human.contains("Invalid    : broken.json"));
 
         let json_str = serde_json::to_string_pretty(&report).expect("serialize doctor report");
         let parsed: serde_json::Value = serde_json::from_str(&json_str).expect("valid json");
