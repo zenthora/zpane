@@ -495,7 +495,7 @@ Maintainer: zenthora <105382125+zenthora@users.noreply.github.com>
 Homepage: https://github.com/zenthora/zpane
 Description: 3-pane Miller column command, subcommand, parameter & variable explorer
  zpane brings the spatial orientation of 3-column Miller file managers
- to interactive shell command construction across PowerShell and POSIX shells.
+ to interactive shell command construction across PowerShell, Nushell, and POSIX shells (Bash, Zsh, Fish).
 EOF
 
     chmod 0755 \

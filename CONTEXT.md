@@ -62,7 +62,7 @@ _Avoid_: Command buffer, Command preview, Preview
 ### Discovery & Shells
 
 **Shell Dialect**:
-The target shell family (`PowerShell`, `POSIX`, or `Fish`) governing variable syntax, path-list separators, built-in variables, and cmdlet availability.
+The target shell family (`PowerShell`, `POSIX`, `Fish`, or `Nushell`) governing variable syntax, path-list separators, built-in variables, and cmdlet availability.
 _Avoid_: Shell type, Shell mode
 
 **Command Catalog**:

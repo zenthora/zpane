@@ -12,7 +12,7 @@ URL:            https://github.com/zenthora/zpane
 %description
 zpane brings the spatial orientation of 3-column Miller file managers
 (yazi, ranger, lf) to interactive shell command construction across
-PowerShell, Bash, Zsh, Fish, and Termux.
+PowerShell, Bash, Zsh, Fish, Nushell, and Termux.
 
 %prep
 # Binary pre-built via cargo
