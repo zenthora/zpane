@@ -177,16 +177,37 @@ pub fn sanitize_initial_buffer(raw: &str, dialect: ShellDialect) -> Cow<'_, str>
     }
     let mut state = QuoteState::default();
     let mut out = String::with_capacity(raw.len());
+    let mut folded_cr_continuation = false;
 
     for ch in raw.chars() {
+        let was_in_quotes = state.in_quotes();
         match state.step(ch, Some(dialect)) {
             QuoteStep::EscapedChar => {
-                if !is_disallowed_control(ch) {
-                    out.push(ch);
+                if !was_in_quotes && ch == '\r' {
+                    out.pop();
+                    out.push(' ');
+                    folded_cr_continuation = true;
+                } else if !was_in_quotes && ch == '\n' {
+                    out.pop();
+                    out.push(' ');
+                    folded_cr_continuation = false;
+                } else {
+                    folded_cr_continuation = false;
+                    if !is_disallowed_control(ch) {
+                        out.push(ch);
+                    }
                 }
             }
-            QuoteStep::EscapePrefix | QuoteStep::QuoteToggle => out.push(ch),
+            QuoteStep::EscapePrefix | QuoteStep::QuoteToggle => {
+                folded_cr_continuation = false;
+                out.push(ch);
+            }
             QuoteStep::Plain => {
+                if ch == '\n' && folded_cr_continuation {
+                    folded_cr_continuation = false;
+                    continue;
+                }
+                folded_cr_continuation = false;
                 if matches!(ch, '\n' | '\t') && !state.in_quotes() {
                     out.push(' ');
                 } else if !is_disallowed_control(ch) {
@@ -345,6 +366,10 @@ pub fn format_custom_value_token(raw: &str, dialect: ShellDialect) -> String {
         return String::new();
     }
 
+    if trimmed == "\"\"" || trimmed == "''" {
+        return trimmed.to_string();
+    }
+
     if trimmed.starts_with('"') {
         let inner = trimmed
             .strip_prefix('"')
@@ -352,10 +377,8 @@ pub fn format_custom_value_token(raw: &str, dialect: ShellDialect) -> String {
             .unwrap_or("");
         if !inner.is_empty()
             && !inner.contains('"')
-            && !inner.contains('\\')
-            && inner
-                .chars()
-                .all(|ch| ch.is_whitespace() || is_safe_unquoted_char(ch, false))
+            && (dialect.is_powershell() || !inner.contains('\\'))
+            && is_benign_double_quotable(inner, Some(dialect))
         {
             return format!("\"{inner}\"");
         }
@@ -366,10 +389,10 @@ pub fn format_custom_value_token(raw: &str, dialect: ShellDialect) -> String {
             .unwrap_or("");
         if !inner.is_empty()
             && !inner.contains('\'')
-            && !inner.contains('\\')
+            && (dialect.is_powershell() || !inner.contains('\\'))
             && inner
                 .chars()
-                .all(|ch| ch.is_whitespace() || is_safe_unquoted_char(ch, false))
+                .all(|ch| ch.is_whitespace() || is_safe_unquoted_char(ch, dialect.is_powershell()))
         {
             return format!("'{inner}'");
         }
@@ -447,6 +470,79 @@ pub(crate) fn is_valid_single_quoted(token: &str, dialect: ShellDialect) -> bool
         }
         ShellDialect::Nushell => !inner.contains('\''),
     }
+}
+
+/// Unwraps a balanced outer single- or double-quoted shell token using `dialect`'s
+/// escaping rules, returning `Cow::Borrowed(token)` when `token` is not cleanly wrapped.
+pub fn unquote_shell_word_for_dialect(token: &str, dialect: ShellDialect) -> Cow<'_, str> {
+    if token.len() < 2 {
+        return Cow::Borrowed(token);
+    }
+    if token.starts_with('\'') && token.ends_with('\'') && is_valid_single_quoted(token, dialect) {
+        let inner = &token[1..token.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        match dialect {
+            ShellDialect::PowerShell => {
+                let mut chars = inner.chars();
+                while let Some(ch) = chars.next() {
+                    if ch == '\'' && chars.next() == Some('\'') {
+                        out.push('\'');
+                    } else {
+                        out.push(ch);
+                    }
+                }
+            }
+            ShellDialect::Posix => {
+                let mut rest = inner;
+                while let Some(pos) = rest.find("'\\''") {
+                    out.push_str(&rest[..pos]);
+                    out.push('\'');
+                    rest = &rest[pos + 4..];
+                }
+                out.push_str(rest);
+            }
+            ShellDialect::Fish => {
+                let mut chars = inner.chars();
+                while let Some(ch) = chars.next() {
+                    if ch == '\\' {
+                        if let Some(next) = chars.next() {
+                            out.push(next);
+                        }
+                    } else {
+                        out.push(ch);
+                    }
+                }
+            }
+            ShellDialect::Nushell => return Cow::Borrowed(inner),
+        }
+        return Cow::Owned(out);
+    }
+    if token.starts_with('"') && token.ends_with('"') {
+        let inner = &token[1..token.len() - 1];
+        let ps_mode = dialect.is_powershell();
+        let esc_char = if ps_mode { '`' } else { '\\' };
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == esc_char {
+                match chars.next() {
+                    Some(next @ ('"' | '\\' | '`' | '$')) => out.push(next),
+                    Some(other) => {
+                        out.push(esc_char);
+                        out.push(other);
+                    }
+                    None => return Cow::Borrowed(token),
+                }
+            } else if ch == '"' {
+                // Unescaped quote before the end means this is not a single balanced wrapper.
+                return Cow::Borrowed(token);
+            } else {
+                out.push(ch);
+            }
+        }
+        return Cow::Owned(out);
+    }
+    Cow::Borrowed(token)
 }
 
 /// Safely splits a prompt buffer at a 0-based character cursor offset, clamping out-of-bounds
@@ -631,6 +727,63 @@ mod tests {
         assert_eq!(
             split_buffer_at_cursor("git status ", 11),
             ("git status ", "")
+        );
+    }
+
+    #[test]
+    fn test_line_continuations_empty_quotes_backslash_paths_and_unquote() {
+        assert_eq!(
+            sanitize_initial_buffer("echo \\\nfoo", ShellDialect::Posix),
+            "echo  foo"
+        );
+        assert_eq!(
+            sanitize_initial_buffer("echo `\r\nfoo", ShellDialect::PowerShell),
+            "echo  foo"
+        );
+        assert_eq!(
+            format_custom_value_token("\"\"", ShellDialect::Posix),
+            "\"\""
+        );
+        assert_eq!(format_custom_value_token("''", ShellDialect::Posix), "''");
+        assert_eq!(
+            format_custom_value_token(r"'C:\temp'", ShellDialect::PowerShell),
+            r"'C:\temp'"
+        );
+        assert_eq!(
+            format_custom_value_token(r#""C:\temp""#, ShellDialect::PowerShell),
+            r#""C:\temp""#
+        );
+        assert_eq!(
+            unquote_shell_word_for_dialect("'a''b'", ShellDialect::PowerShell),
+            "a'b"
+        );
+        assert_eq!(
+            unquote_shell_word_for_dialect(r"'a'\''b'", ShellDialect::Posix),
+            "a'b"
+        );
+        assert_eq!(
+            unquote_shell_word_for_dialect(r"'a\'b'", ShellDialect::Fish),
+            "a'b"
+        );
+        assert_eq!(
+            unquote_shell_word_for_dialect(r"'C:\temp'", ShellDialect::Nushell),
+            r"C:\temp"
+        );
+        assert_eq!(
+            unquote_shell_word_for_dialect(r#""say \"hi\"""#, ShellDialect::Posix),
+            r#"say "hi""#
+        );
+        assert_eq!(
+            unquote_shell_word_for_dialect(r#""say `"hi`"""#, ShellDialect::PowerShell),
+            r#"say "hi""#
+        );
+        assert_eq!(
+            unquote_shell_word_for_dialect(r#""a" "b""#, ShellDialect::Posix),
+            r#""a" "b""#
+        );
+        assert_eq!(
+            unquote_shell_word_for_dialect("plain", ShellDialect::Posix),
+            "plain"
         );
     }
 }

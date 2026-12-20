@@ -166,6 +166,14 @@ pub fn sanitize_variable_token(token: &str, dialect: ShellDialect) -> Option<Str
                     {
                         return Some(token.to_string());
                     }
+                    if (prefix.eq_ignore_ascii_case("global")
+                        || prefix.eq_ignore_ascii_case("script")
+                        || prefix.eq_ignore_ascii_case("local")
+                        || prefix.eq_ignore_ascii_case("private"))
+                        && is_ascii_ident(name)
+                    {
+                        return Some(token.to_string());
+                    }
                     return None;
                 }
                 return is_ascii_ident(inner).then(|| token.to_string());
@@ -191,10 +199,11 @@ pub fn sanitize_variable_token(token: &str, dialect: ShellDialect) -> Option<Str
             }
             let rest = &token[1..];
             if let Some((scope, ident)) = rest.split_once(':') {
-                if matches!(
-                    scope.to_ascii_lowercase().as_str(),
-                    "global" | "script" | "local" | "private"
-                ) && is_ascii_ident(ident)
+                if (scope.eq_ignore_ascii_case("global")
+                    || scope.eq_ignore_ascii_case("script")
+                    || scope.eq_ignore_ascii_case("local")
+                    || scope.eq_ignore_ascii_case("private"))
+                    && is_ascii_ident(ident)
                 {
                     return Some(token.to_string());
                 }
@@ -217,12 +226,20 @@ pub fn sanitize_variable_token(token: &str, dialect: ShellDialect) -> Option<Str
         }
         ShellDialect::Fish => {
             let rest = &token[1..];
-            (!rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
-                .then(|| token.to_string())
+            is_ascii_ident(rest).then(|| token.to_string())
         }
         ShellDialect::Nushell => {
             if token == "$in" {
                 return Some(token.to_string());
+            }
+            if let Some(quoted) = token
+                .strip_prefix("$env.'")
+                .and_then(|s| s.strip_suffix('\''))
+            {
+                return (!quoted.is_empty()
+                    && !quoted.contains('\'')
+                    && !has_disallowed_control(quoted))
+                .then(|| token.to_string());
             }
             if let Some(rest) = token
                 .strip_prefix("$env.")
@@ -568,7 +585,11 @@ impl Entry {
     pub fn commits_without_value(&self) -> bool {
         self.role == EntryRole::Token
             && self.kind == EntryKind::Flag
-            && (self.children.is_empty() || self.children.iter().any(Entry::is_placeholder))
+            && (self.children.is_empty()
+                || self
+                    .children
+                    .iter()
+                    .any(|c| c.is_placeholder() && c.kind == EntryKind::Flag))
     }
 
     /// Whether this parameter or flag Entry matches a raw command token (`-Id`, `--id`, `-Id:value`, `--extension=rs`)
@@ -1238,5 +1259,43 @@ mod tests {
         assert_eq!(set_a_names, vec!["-Target", "-OptionalFirst", "-ModeA"]);
         let a_sets: HashSet<String> = ["SetA".to_string()].into_iter().collect();
         assert!(set_a[0].is_mandatory_for_sets(Some(&a_sets)));
+    }
+
+    #[test]
+    fn test_loading_flag_does_not_commit_without_value() {
+        let mut loading_flag = Entry::new("-Flag", "-Flag", EntryKind::Flag, "");
+        loading_flag.children = vec![Entry::placeholder(
+            "Loading...",
+            EntryKind::Loading,
+            "Pending",
+        )];
+        assert!(!loading_flag.commits_without_value());
+    }
+
+    #[test]
+    fn test_sanitize_variable_token_ps_scopes_fish_digits_and_nu_quoted_env() {
+        assert!(is_safe_variable_token(
+            "${global:foo}",
+            ShellDialect::PowerShell
+        ));
+        assert!(is_safe_variable_token(
+            "${script:bar}",
+            ShellDialect::PowerShell
+        ));
+        assert!(is_safe_variable_token(
+            "${local:baz}",
+            ShellDialect::PowerShell
+        ));
+        assert!(is_safe_variable_token(
+            "${private:qux}",
+            ShellDialect::PowerShell
+        ));
+        assert!(!is_safe_variable_token("$0", ShellDialect::Fish));
+        assert!(!is_safe_variable_token("$123", ShellDialect::Fish));
+        assert!(is_safe_variable_token(
+            "$env.'ProgramFiles(x86)'",
+            ShellDialect::Nushell
+        ));
+        assert!(!is_safe_variable_token("$env.''", ShellDialect::Nushell));
     }
 }
